@@ -2,6 +2,7 @@
 #include <SPI.h>
 #include <SD.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
@@ -12,7 +13,7 @@
 #include <cmath>
 
 // ============================================================================
-// CONFIGURATION & NAMED CONSTANTS (RAW UNFILTERED CALIBRATION BUILD)
+// CONFIGURATION & NAMED CONSTANTS
 // ============================================================================
 const char* AP_SSID        = "ESP32-7F3A";
 const char* AP_PASS        = "RktCtrl#2026!"; // WPA2, >= 8 chars
@@ -24,12 +25,15 @@ constexpr uint8_t I2C_SCL_PIN    = 22;
 constexpr uint8_t GPS_RX_PIN     = 16;
 constexpr uint8_t GPS_TX_PIN     = 17;
 constexpr uint8_t SD_CS_PIN      = 5;
+constexpr uint8_t STATUS_LED_PIN = 2;               // On-board blue LED (DevKit V1)
 constexpr uint8_t BME280_ADDR    = 0x76;
 constexpr uint8_t MPU6500_ADDR   = 0x68;
 
 // Timing & Watchdog Constants
 constexpr uint32_t WDT_TIMEOUT_SEC       = 15;      // Must exceed the ~10s a stalled Wi-Fi write can block
-constexpr uint32_t SENSOR_INTERVAL_US    = 50000;   // 20 Hz loop
+constexpr uint32_t SENSOR_INTERVAL_MS    = 10;      // 100 Hz sensor task
+constexpr uint8_t  BARO_EVERY_N          = 5;       // 20 Hz: a BME280 reading takes ~46 ms at x16
+constexpr uint8_t  GPS_EVERY_N           = 5;       // 20 Hz position blend
 constexpr uint32_t SERIAL_INTERVAL_MS    = 250;     // 4 Hz Serial Monitor
 constexpr uint32_t LOG_FLUSH_INTERVAL_MS = 1000;    // 1 Hz SD card flush
 constexpr uint32_t ZERO_COOLDOWN_MS      = 5000;    // 5s rate limit on /zero
@@ -38,20 +42,42 @@ constexpr uint32_t LANDING_STILL_MS      = 3000;
 
 // Raw Sensor Constants (No Smoothing / No Deadbands)
 constexpr float GRAVITY_MS2              = 9.81f;
-constexpr float ACCEL_NOISE_FLOOR_MS2    = 0.0f;    // Raw unclipped linear accel
-constexpr float GYRO_YAW_DEADBAND_DPS    = 0.0f;    // Raw unclipped gyro yaw
-constexpr float COMP_FILTER_GYRO_WEIGHT  = 0.96f;
-constexpr float COMP_FILTER_ACCEL_WEIGHT = 0.04f;
+constexpr float RAW_PER_G                = 16384.0f; // MPU-6500 counts per g in its 2 g range
 constexpr float GPS_FUSION_ALPHA         = 0.50f;   // 50/50 raw blend so both GPS & IMU drift show
 constexpr float LAUNCH_ACCEL_THRESH_MS2  = 7.5f;
 constexpr float LAUNCH_ALT_BACKUP_M      = 4.0f;
 constexpr float LAUNCH_VZ_BACKUP_MS      = 8.0f;    // Rejects pad pressure drift and carrying the rocket uphill
-constexpr uint8_t LAUNCH_CONFIRM_SAMPLES = 4;
+constexpr uint8_t LAUNCH_CONFIRM_SAMPLES = 20;      // 0.2 s at 100 Hz
 constexpr float APOGEE_MIN_ALT_M         = 5.0f;
-constexpr float APOGEE_DESCENT_VZ_MS     = -1.5f;
 constexpr float LANDED_G_TOLERANCE       = 0.15f;
-constexpr float LANDED_ALT_TOLERANCE_M   = 1.0f;    // Altitude band; raw 20 Hz vz is too noisy to test
+constexpr float LANDED_ALT_TOLERANCE_M   = 1.0f;
 constexpr float METERS_PER_DEG_LAT       = 111320.0f;
+
+// Flight Analysis Constants
+constexpr float LAUNCH_ROD_M             = 1.0f;    // Set to your launch rod length
+constexpr float PAD_MAX_TILT_DEG         = 30.0f;   // Model rocket safety code limit
+constexpr float PAD_TRACK_SEC            = 10.0f;   // How slowly the pad altitude follows pressure drift
+constexpr float BARO_NOISE_M             = 0.4f;
+constexpr float BARO_GATE_M              = 15.0f;   // Bigger jumps are treated as ejection pressure spikes
+constexpr float ATTITUDE_LEVEL_GAIN      = 1.0f;    // Pull towards gravity while at rest, 1/s
+constexpr float CAL_MAX_OFFSET_G         = 0.25f;
+constexpr float CAL_MAX_GYRO_DPS         = 20.0f;
+constexpr float ACCEL_CLIP_G             = 15.8f;
+constexpr float EJECT_JUMP_G             = 3.0f;    // Estimate: tune from the first few flight logs
+constexpr float FAST_DESCENT_MS          = 15.0f;   // Faster than this means no working parachute
+constexpr float LANDED_SPIN_DPS          = 20.0f;
+constexpr int32_t CHUTE_OPEN_MS          = 2000;
+constexpr int32_t FALSE_LAUNCH_MS        = 3000;    // Still under 5 m by now: it was only a knock
+constexpr uint32_t LANDING_ALT_STILL_MS  = 15000;
+constexpr uint8_t BURNOUT_CONFIRM_SAMPLES = 5;
+constexpr uint8_t APOGEE_CONFIRM_SAMPLES  = 10;
+
+// Logging Constants
+constexpr size_t LOG_QUEUE_ROWS          = 256;     // ~2.5 s, rides out slow SD writes
+constexpr size_t PRELAUNCH_ROWS          = 100;     // 1 s kept from before launch
+constexpr size_t LOG_ROW_MAX             = 400;
+constexpr uint16_t TRACE_MAX             = 600;
+const char* SUMMARY_FILE                 = "/flights.csv";
 
 // ============================================================================
 // GLOBAL OBJECTS & STATE
@@ -68,7 +94,7 @@ enum FlightState : uint8_t {
   STATE_APOGEE  = 2,
   STATE_LANDED  = 3
 };
-FlightState flightState = STATE_STANDBY;
+volatile FlightState flightState = STATE_STANDBY;
 
 // Soft-fail hardware health flags
 bool bmeOk   = false;
@@ -77,14 +103,13 @@ bool sdOk    = false;
 bool sdError = false;
 
 String currentLogFile = "/flight_01.csv";
+uint16_t logNumber = 1;
 
 // Timers
-uint32_t lastSensorUs    = 0;
 uint32_t lastSerialMs    = 0;
 uint32_t lastLogFlushMs  = 0;
 uint32_t lastZeroMs      = 0;
 uint32_t launchMs        = 0;
-uint32_t touchdownMs     = 0;
 uint32_t stillStartMs    = 0;
 float    stillRefAlt     = 0.0f;
 uint8_t  launchSampleCnt = 0;
@@ -105,10 +130,85 @@ float netVerticalAccel = 0.0f;
 float totalG = 1.0f;
 float pitch = 0.0f, roll = 0.0f, yaw = 0.0f;
 
-// Post-Flight Peak Records
-float maxAltitude  = 0.0f;
-float maxVelocityZ = 0.0f;
-float maxGForce    = 1.0f;
+// Board mounting & calibration
+uint8_t upAxis     = 2;       // Sensor axis pointing up the rocket: 0 = X, 1 = Y, 2 = Z
+bool    upNegative = false;
+bool    calOk      = false;
+volatile bool zeroRequested = false;
+
+// Attitude quaternion (body to level frame) & filtered vertical motion
+float qw = 1.0f, qx = 0.0f, qy = 0.0f, qz = 0.0f;
+float gyroX = 0.0f, gyroY = 0.0f, gyroZ = 0.0f;
+float tiltDeg = 0.0f;
+bool  attitudeValid = true;
+bool  baroNew = false;
+float kfH = 0.0f, kfV = 0.0f;
+float kfP00 = 1.0f, kfP01 = 0.0f, kfP11 = 1.0f;
+float padAlt = 0.0f;
+float aglM = 0.0f;            // Filtered height above the pad
+float predictedApogee = 0.0f;
+float predictedCoastSec = 0.0f;   // Time left to natural apogee
+
+// Flight analysis. Plain data, so it can be stored in flash as is. Times are ms after launch, 0 = not seen.
+constexpr uint8_t FLAG_ACCEL_CLIPPED = 1;
+constexpr uint8_t FLAG_FAST_DESCENT  = 2;
+struct FlightReport {
+  float maxAlt, maxVz, maxG, maxMach, maxQPa, rodExitSpeed, maxSpinDps, burnoutAlt, burnoutTilt, bestDelay;
+  float descentRate, driftSpeed, driftDeg, landDist, landDeg;
+  int32_t burnoutMs, apogeeMs, ejectMs, landMs;
+  double lat, lng;
+  uint16_t logNum;
+  uint8_t flags, resets;
+};
+FlightReport rpt = {};
+FlightReport lastReport = {};   // Previous flight, reloaded from flash at power-up
+float    rodV = 0.0f, rodH = 0.0f;
+float    padTempC = 15.0f, padDensity = 1.225f;
+float    slowG = 1.0f;
+uint8_t  burnoutCnt = 0, apogeeCnt = 0;
+int32_t  chuteRefMs = 0;
+float    chuteRefAlt = 0.0f;
+uint32_t altStillStartMs = 0;
+float    altStillRef = 0.0f;
+bool     apogeeHadFix = false;
+double   apogeeLat = 0.0, apogeeLng = 0.0;
+
+struct TracePoint { uint32_t ms; float alt, vz, g; };
+TracePoint trace[TRACE_MAX];
+uint16_t traceLen = 0;
+uint16_t traceEvery = 10;
+
+// One sample of everything that is logged
+struct LogRow {
+  uint32_t ms, met;
+  uint8_t state, flags;
+  bool burnout, ejected;
+  bool fix, calOk;
+  int sats;
+  double lat, lng;
+  float posX, posY, rawAlt, rawVz, agl, vz, predicted, totalG, linAx, linAy;
+  float ax, ay, az, gx, gy, gz, pitch, roll, yaw, tilt;
+  float tempC, humidity, pressure, density, gpsAlt, gpsSpeed, hdop;
+};
+struct Telemetry : LogRow {     // What the web page and status light see
+  FlightReport rpt;
+};
+Telemetry telem = {};
+portMUX_TYPE telemMux = portMUX_INITIALIZER_UNLOCKED;
+QueueHandle_t logQueue = nullptr;
+volatile uint32_t droppedRows = 0;
+
+struct ResumePoint {
+  uint32_t magic, metMs;
+  uint8_t state, upAxis;
+  bool hasOrigin, upNegative, calOk;
+  float accOffset[3], gyrOffset[3];
+  float groundPressureHpa, padAlt, kfV, padTempC, padDensity;
+  double originLat, originLng;
+  FlightReport rpt;
+};
+constexpr uint32_t RESUME_MAGIC = 0x4E315246;
+RTC_NOINIT_ATTR ResumePoint resume;
 
 // GPS & Non-Volatile Recovery Beacon
 bool   hasOrigin    = false;
@@ -118,7 +218,7 @@ double lastValidLat = 0.0, lastValidLng = 0.0;
 int    currentSats  = 0;
 
 // Crash-Safe Log Buffer
-constexpr size_t LOG_BUF_SIZE = 512;
+constexpr size_t LOG_BUF_SIZE = 8192;
 char   logBuf[LOG_BUF_SIZE];
 size_t logLen = 0;
 
@@ -149,6 +249,36 @@ void setGPSAirborneMode() {
   delay(100);
 }
 
+void sendUbx(uint8_t cls, uint8_t id, const uint8_t* payload, uint8_t len) {
+  uint8_t head[] = {0xB5, 0x62, cls, id, len, 0x00};
+  uint8_t a = 0, b = 0;
+  for (uint8_t i = 2; i < 6; i++) { a += head[i]; b += a; }
+  for (uint8_t i = 0; i < len; i++) { a += payload[i]; b += a; }
+  Serial2.write(head, sizeof(head));
+  Serial2.write(payload, len);
+  Serial2.write(a);
+  Serial2.write(b);
+  delay(20);
+}
+
+// 4 positions a second. The unused sentences are switched off so it still fits in 9600 baud.
+void setGPSFastRate() {
+  for (uint8_t sentence = 1; sentence <= 5; sentence++) {      // GLL, GSA, GSV, RMC, VTG
+    if (sentence == 4) continue;
+    const uint8_t msgOff[] = {0xF0, sentence, 0};
+    sendUbx(0x06, 0x01, msgOff, sizeof(msgOff));
+  }
+  const uint8_t rate[] = {0xFA, 0x00, 0x01, 0x00, 0x01, 0x00}; // 250 ms
+  sendUbx(0x06, 0x08, rate, sizeof(rate));
+}
+
+Telemetry latestTelemetry() {
+  portENTER_CRITICAL(&telemMux);
+  Telemetry t = telem;
+  portEXIT_CRITICAL(&telemMux);
+  return t;
+}
+
 String getNextLogFilename() {
   for (int i = 1; i <= 99; i++) {
     char fname[24];
@@ -166,6 +296,7 @@ String getNextLogFilename() {
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE HTML><html>
 <head>
+  <meta charset="utf-8">
   <title>FLIGHT TELEMETRY // MISSION CONTROL</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
@@ -309,7 +440,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
     .switch-deck {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(5, 1fr);
       gap: 10px;
       background: var(--panel);
       border: 1px solid var(--border);
@@ -342,6 +473,11 @@ const char index_html[] PROGMEM = R"rawliteral(
     .hw-btn:disabled { opacity: 0.35; cursor: not-allowed; border-bottom-color: var(--muted); }
     .hw-warn { border-bottom-color: var(--amber); }
     .hw-ok { border-bottom-color: var(--green); }
+    .report-grid { display: grid; grid-template-columns: 0.8fr 1.3fr 1.1fr; gap: 12px; margin-bottom: 12px; }
+    @media (max-width: 1050px) { .report-grid { grid-template-columns: 1fr; } }
+    .report-grid .screen { justify-content: flex-start; }
+    .report-grid canvas { height: 240px; }
+    .report-grid .d-num { font-size: 0.95rem; }
     .hw-sub { font-size: 0.6rem; color: var(--muted); font-weight: 400; }
   </style>
 </head>
@@ -487,6 +623,21 @@ const char index_html[] PROGMEM = R"rawliteral(
 
   </div>
 
+  <div class="report-grid">
+    <div class="screen">
+      <div class="screen-hdr"><span>PREFLIGHT</span><span id="go-badge">--</span></div>
+      <div class="checklist" id="preflight" style="margin-bottom:0;"></div>
+    </div>
+    <div class="screen">
+      <div class="screen-hdr"><span id="rpt-title">FLIGHT REPORT</span><span id="rpt-warn" style="color:#ef4444;"></span></div>
+      <div class="telem-matrix" id="report"></div>
+    </div>
+    <div class="screen">
+      <div class="screen-hdr"><span>FLIGHT PROFILE</span><span id="trace-key"><span style="color:#fafafa;">ALTITUDE</span> <span style="color:#f59e0b;">SPEED</span></span></div>
+      <canvas id="traceCanvas" width="480" height="240"></canvas>
+    </div>
+  </div>
+
   <div class="switch-deck">
     <button class="hw-btn hw-warn" id="zero-btn" onclick="zeroSensors()">
       <span>ZERO / TARE SENSORS</span>
@@ -496,20 +647,117 @@ const char index_html[] PROGMEM = R"rawliteral(
       <span>DOWNLOAD FLIGHT CSV</span>
       <span class="hw-sub" id="sd-sub">EXTRACT MICROSD TELEMETRY</span>
     </button>
+    <button class="hw-btn" onclick="toggleVoice()">
+      <span>VOICE CALLOUTS</span>
+      <span class="hw-sub" id="voice-sub">OFF</span>
+    </button>
     <div class="hw-btn hw-ok" style="cursor:default;">
       <span>REC LAT: <span id="lat">0.000000</span></span>
       <span class="hw-sub">LAST CONFIRMED GNSS FIX</span>
     </div>
     <div class="hw-btn hw-ok" style="cursor:default;">
       <span>REC LNG: <span id="lng">0.000000</span></span>
-      <span class="hw-sub">FLASH RECOVERY BEACON</span>
+      <a class="hw-sub" id="map-link" style="color:#a1a1aa;">OPEN IN MAPS</a>
     </div>
   </div>
 
   <script>
     const API_TOKEN = "MsnCtrl99";
-    let telem = { alt:0, vz:0, g:1.0, ax:0, ay:0, pitch:0, roll:0, yaw:0, px:0, py:0, lat:0, lng:0, sats:0, fix:false, state:0, met:0, maxAlt:0, maxVz:0, maxG:1.0, temp:0, hum:0, press:1013, sdErr:false, sdOk:true, bmeOk:true, imuOk:true, log:0 };
+    let telem = { alt:0, vz:0, g:1.0, ax:0, ay:0, pitch:0, roll:0, yaw:0, px:0, py:0, lat:0, lng:0, sats:0, fix:false, state:0, met:0, maxAlt:0, maxVz:0, maxG:1.0, temp:0, hum:0, press:1013, sdErr:false, sdOk:true, bmeOk:true, imuOk:true, log:0, calOk:true, tilt:0, burn:false, eject:false, fast:false, pred:0, rssi:0, hdop:0, density:1.225, dropped:0 };
     let pathHistory = [{x:0, y:0, z:0}];
+
+    let voiceOn = false, lastRx = Date.now(), spoken = {}, reportState = -1;
+
+    function toggleVoice() {
+      voiceOn = !voiceOn;
+      document.getElementById('voice-sub').innerText = voiceOn ? 'ON' : 'OFF';
+      if (voiceOn) say('test' + Date.now(), 'Voice callouts on');
+    }
+
+    function say(key, text) {
+      if (!voiceOn || spoken[key] || !window.speechSynthesis) return;
+      spoken[key] = true;
+      speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+    }
+
+    function callouts(d) {
+      if (d.state === 0) { if (spoken.lift) spoken = {}; return; }
+      say('lift', 'Liftoff');
+      if (d.burn) say('burn', 'Burnout');
+      if (d.state >= 2) say('apo', 'Apogee, ' + Math.round(d.maxAlt) + ' meters');
+      if (d.eject) say('eject', 'Ejection');
+      if (d.fast) say('fast', 'Warning, fast descent');
+      if (d.state === 3) say('land', 'Touchdown');
+    }
+
+    function cell(label, value, unit) {
+      return `<div class="d-cell"><div class="micro-lbl">${label}</div><div class="d-num">${value}<span class="stat-unit">${unit || ''}</span></div></div>`;
+    }
+
+    function updatePreflight(d) {
+      const densityAlt = 44330.8 * (1 - Math.pow(d.density / 1.225, 0.23497));
+      const checks = [
+        ['Sensors', d.bmeOk && d.imuOk, d.bmeOk && d.imuOk ? 'OK' : 'MISSING'],
+        ['SD card', d.sdOk && !d.sdErr, d.sdOk && !d.sdErr ? 'LOG ' + d.log : 'FAULT'],
+        ['Calibration', d.calOk, d.calOk ? 'OK' : 'STAND UP, PRESS ZERO'],
+        ['Tilt under 30°', d.tilt < 30, d.tilt.toFixed(0) + '°'],
+        ['GPS lock (optional)', d.fix && d.sats >= 5, d.sats + ' SATS, HDOP ' + d.hdop.toFixed(1), true]
+      ];
+      const go = checks.every(c => c[1] || c[3]);
+      const badge = document.getElementById('go-badge');
+      badge.innerText = d.state !== 0 ? 'IN FLIGHT MODE' : go ? 'GO' : 'NO-GO';
+      badge.style.color = d.state !== 0 ? '#a1a1aa' : go ? '#22c55e' : '#ef4444';
+      document.getElementById('preflight').innerHTML = checks.map(c =>
+        `<div class="chk-item"><span>${c[0]}</span><span class="pill ${c[1] ? 'pill-ok' : 'pill-wait'}">${c[2]}</span></div>`).join('') +
+        `<div class="chk-item"><span>Density altitude</span><span>${Math.round(densityAlt)} m</span></div>` +
+        `<div class="chk-item"><span>Phone signal (walk to find rocket)</span><span>${d.rssi ? d.rssi + ' dBm' : '--'}</span></div>`;
+    }
+
+    function updateReport() {
+      fetch('/report', { headers: { 'X-Zero-Token': API_TOKEN } }).then(r => r.json()).then(r => {
+        const sec = ms => ms ? (ms / 1000).toFixed(1) : '--';
+        const num = (v, n) => v ? v.toFixed(n) : '--';
+        const ejectGap = r.eject && r.apogee ? ((r.eject - r.apogee) / 1000).toFixed(1) : null;
+        document.getElementById('rpt-title').innerText = (r.live ? 'FLIGHT REPORT' : 'LAST FLIGHT') + (r.log ? ' // LOG ' + r.log : '');
+        const warn = [];
+        if (r.flags & 2) warn.push('FAST DESCENT');
+        if (r.flags & 1) warn.push('ACCEL OVER 16G');
+        if (r.resets) warn.push('RESET IN FLIGHT');
+        document.getElementById('rpt-warn').innerText = warn.join(', ');
+        document.getElementById('report').innerHTML =
+          cell('APOGEE', num(r.alt, 1), 'm') + cell('TOP SPEED', num(r.vz, 1), 'm/s') + cell('MACH', num(r.mach, 2)) +
+          cell('PEAK LOAD', num(r.g, 1), 'G') + cell('OFF THE ROD', num(r.rod, 1), 'm/s') + cell('MAX Q', num(r.q / 1000, 2), 'kPa') +
+          cell('BURN TIME', sec(r.burnout), 's') + cell('TILT AT BURNOUT', num(r.tilt, 0), '°') + cell('MAX SPIN', num(r.spin / 360, 1), 'rev/s') +
+          cell('TIME TO APOGEE', sec(r.apogee), 's') + cell('BEST MOTOR DELAY', num(r.delay, 1), 's') +
+          cell('EJECTION', ejectGap === null ? '--' : Math.abs(ejectGap).toFixed(1), ejectGap === null ? '' : ejectGap < 0 ? 's early' : 's late') +
+          cell('DESCENT', num(r.descent, 1), 'm/s') + cell('WIND DRIFT', num(r.drift, 1), r.drift ? 'm/s to ' + r.driftDeg.toFixed(0) + '°' : '') +
+          cell('LANDED', num(r.dist, 0), r.dist ? 'm at ' + r.bearing.toFixed(0) + '°' : '');
+      }).catch(() => {});
+    }
+
+    function updateTrace() {
+      fetch('/trace', { headers: { 'X-Zero-Token': API_TOKEN } }).then(r => r.ok ? r.json() : []).then(pts => {
+        const c = document.getElementById('traceCanvas'), ctx = c.getContext('2d');
+        ctx.clearRect(0, 0, c.width, c.height);
+        ctx.font = '11px monospace';
+        ctx.fillStyle = '#71717a';
+        if (pts.length < 2) { ctx.fillText('Appears after landing', 170, 120); return; }
+        const L = 10, R = c.width - 10, T = 22, B = c.height - 22, tEnd = pts[pts.length - 1][0];
+        const line = (i, color) => {
+          const hi = Math.max(1, ...pts.map(p => p[i])), lo = Math.min(0, ...pts.map(p => p[i]));
+          ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+          pts.forEach((p, k) => {
+            const x = L + (R - L) * p[0] / tEnd, y = B - (B - T) * (p[i] - lo) / (hi - lo);
+            if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+          });
+          ctx.stroke();
+          return hi;
+        };
+        const topV = line(2, '#f59e0b'), topA = line(1, '#fafafa');
+        ctx.fillText(`peak ${topA.toFixed(0)} m, ${topV.toFixed(0)} m/s`, L, 14);
+        ctx.fillText(`${(tEnd / 1000).toFixed(0)} s`, R - 30, B + 16);
+      }).catch(() => {});
+    }
 
     function zeroSensors() {
       const msgEl = document.getElementById('sys-msg');
@@ -521,7 +769,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         const txt = await r.text();
         if (r.ok) {
           pathHistory = [{x:0, y:0, z:0}];
-          msgEl.innerText = "ZEROED";
+          msgEl.innerText = "HOLD STILL 2S";
         } else {
           msgEl.innerText = txt;
         }
@@ -530,7 +778,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     }
 
     function downloadCSV() {
-      const n = prompt('Flight log number (1-99). This session is recording to log ' + telem.log + '.', telem.log);
+      const n = prompt('Flight log number (1-99), or 0 for the summary of all flights. This session is recording to log ' + telem.log + '.', telem.log);
       if (n === null) return;
       fetch('/download?n=' + encodeURIComponent(n), {
         headers: { 'X-Zero-Token': API_TOKEN }
@@ -543,7 +791,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'flight_' + n.padStart(2, '0') + '.csv';
+        a.download = n.trim() === '0' ? 'flights.csv' : 'flight_' + n.padStart(2, '0') + '.csv';
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -554,7 +802,10 @@ const char index_html[] PROGMEM = R"rawliteral(
     function updateHealthBanner() {
       const msgEl = document.getElementById('sys-msg');
       const missing = [['SD', telem.sdOk], ['BARO', telem.bmeOk], ['IMU', telem.imuOk]].filter(s => !s[1]).map(s => s[0]);
-      if (missing.length) {
+      if (Date.now() - lastRx > 2000) {
+        msgEl.style.color = '#ef4444';
+        msgEl.innerText = 'LINK LOST';
+      } else if (missing.length) {
         msgEl.style.color = '#ef4444';
         msgEl.innerText = 'NOT FOUND: ' + missing.join(', ');
       } else if (telem.sdErr) {
@@ -562,7 +813,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         msgEl.innerText = 'SD WRITE FAULT';
       } else {
         msgEl.style.color = '#22c55e';
-        msgEl.innerText = 'RAW CAL MODE';
+        msgEl.innerText = 'NOMINAL';
       }
     }
 
@@ -674,7 +925,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         ctx.beginPath(); ctx.moveTo(f1.x, f1.y); ctx.lineTo(f2.x, f2.y); ctx.lineTo(f3.x, f3.y); ctx.stroke();
       }
 
-      if (telem.state === 1) {
+      if (telem.state === 1 && !telem.burn) {
         let flameLen = 28 + Math.random() * 20;
         let pNoz = projRocket(0, yBase, 0);
         let pFlame = projRocket(0, yBase - flameLen, 0);
@@ -812,6 +1063,15 @@ const char index_html[] PROGMEM = R"rawliteral(
         headers: { 'X-Zero-Token': API_TOKEN }
       }).then(r => r.json()).then(data => {
         telem = data;
+        lastRx = Date.now();
+        callouts(data);
+        updatePreflight(data);
+        document.getElementById('map-link').href = `geo:${data.lat},${data.lng}?q=${data.lat},${data.lng}`;
+        if (data.state !== reportState) {
+          reportState = data.state;
+          updateReport();
+          updateTrace();
+        }
         document.getElementById('alt').innerText = data.alt.toFixed(1);
         document.getElementById('vz').innerText = data.vz.toFixed(1);
         document.getElementById('max-alt').innerText = data.maxAlt.toFixed(1);
@@ -840,7 +1100,7 @@ const char index_html[] PROGMEM = R"rawliteral(
           zSub.innerText = "RESET BARO & INERTIAL ORIGIN";
         }
 
-        let totalTilt = Math.hypot(data.pitch, data.roll);
+        let totalTilt = data.tilt;
         document.getElementById('tilt-badge').innerText = `TILT: ${totalTilt.toFixed(1)}°`;
         document.getElementById('pitch-val').innerText = `${data.pitch.toFixed(1)}°`;
         document.getElementById('roll-val').innerText = `${data.roll.toFixed(1)}°`;
@@ -859,6 +1119,8 @@ const char index_html[] PROGMEM = R"rawliteral(
 
         const phases = ["PAD STANDBY", "POWERED ASCENT", "APOGEE / DESCENT", "TOUCHDOWN"];
         document.getElementById('phase-txt').innerText = phases[data.state] || "PAD STANDBY";
+        if (data.state === 1 && data.burn) document.getElementById('phase-txt').innerText = `COASTING TO ${data.pred.toFixed(0)} M`;
+        if (data.state === 2 && data.fast) document.getElementById('phase-txt').innerText = 'FAST DESCENT';
         updateChecklist(data.state);
 
         let prev = pathHistory[pathHistory.length - 1];
@@ -869,8 +1131,9 @@ const char index_html[] PROGMEM = R"rawliteral(
 
         drawAttitudeAxes();
         drawTrajectoryAxes();
-      });
+      }).catch(updateHealthBanner);
     }, 150);
+    setInterval(() => { if (telem.state > 0) updateReport(); }, 2000);
   </script>
 </body>
 </html>
@@ -879,6 +1142,10 @@ const char index_html[] PROGMEM = R"rawliteral(
 // ============================================================================
 // HTTP ENDPOINT HANDLERS
 // ============================================================================
+bool inFlight() {
+  return flightState == STATE_FLIGHT || flightState == STATE_APOGEE;
+}
+
 void handleRoot() {
   server.send(200, "text/html", index_html);
 }
@@ -899,28 +1166,8 @@ void handleZero() {
   }
   lastZeroMs = nowMs;
 
-  if (bmeOk) {
-    groundPressureHpa = bme.readPressure() / 100.0f;
-  }
-  posX = posY = posZ = prevPosZ = 0.0f;
-  velX = velY = velZ = 0.0f;
-  yaw = 0.0f;
-  maxAltitude = 0.0f;
-  maxVelocityZ = 0.0f;
-  maxGForce = 1.0f;
-  launchSampleCnt = 0;
-  hasOrigin = false;
-
-  if (gps.location.isValid()) {
-    originLat = gps.location.lat();
-    originLng = gps.location.lng();
-    lastValidLat = originLat;
-    lastValidLng = originLng;
-    hasOrigin = true;
-  }
-
-  Serial.println(">> [CMD] SENSORS ZEROED // RAW DRIFT LOGGING");
-  server.send(200, "text/plain", "BASELINE ZEROED");
+  zeroRequested = true;   // Done by sensorTask, which owns the sensors
+  server.send(200, "text/plain", "ZEROING");
 }
 
 void handleDownload() {
@@ -928,32 +1175,20 @@ void handleDownload() {
     server.send(403, "text/plain", "FORBIDDEN");
     return;
   }
-  if (flightState == STATE_FLIGHT || flightState == STATE_APOGEE) {
+  if (inFlight()) {
     server.send(409, "text/plain", "LOCKED IN FLIGHT");
     return;
   }
-  // Optional ?n=1..99 selects an earlier flight; default is the current log
+  // Optional ?n=1..99 selects an earlier flight, 0 the summary; default is the current log
   String logFile = currentLogFile;
   if (server.hasArg("n")) {
     char fname[24];
     snprintf(fname, sizeof(fname), "/flight_%02d.csv", (int)server.arg("n").toInt());
-    logFile = fname;
+    logFile = server.arg("n").toInt() == 0 ? SUMMARY_FILE : fname;
   }
   if (!sdOk || !SD.exists(logFile)) {
     server.send(404, "text/plain", "No flight log found on SD card.");
     return;
-  }
-  if (logLen > 0) {
-    File f = SD.open(currentLogFile, FILE_APPEND);
-    if (f) {
-      size_t written = f.write((const uint8_t*)logBuf, logLen);
-      f.flush();
-      f.close();
-      if (written != logLen) sdError = true;
-    } else {
-      sdError = true;
-    }
-    logLen = 0;
   }
   File f = SD.open(logFile, FILE_READ);
   if (!f) {
@@ -965,7 +1200,7 @@ void handleDownload() {
   server.send(200, "text/csv", "");
   static uint8_t chunk[1024];
   size_t n;
-  while ((n = f.read(chunk, sizeof(chunk))) > 0) {
+  while (!inFlight() && (n = f.read(chunk, sizeof(chunk))) > 0) {
     if (server.client().write(chunk, n) != n) break;
     esp_task_wdt_reset();
     delay(1);
@@ -979,117 +1214,314 @@ void handleData() {
     return;
   }
 
-  uint32_t met = 0;
-  if (flightState == STATE_FLIGHT || flightState == STATE_APOGEE) {
-    met = millis() - launchMs;
-  } else if (flightState == STATE_LANDED) {
-    met = touchdownMs - launchMs;
-  }
+  Telemetry t = latestTelemetry();
+  wifi_sta_list_t phones;
+  int rssi = (esp_wifi_ap_get_sta_list(&phones) == ESP_OK && phones.num > 0) ? phones.sta[0].rssi : 0;
 
-  char buf[512];
+  char buf[1024];
   snprintf(buf, sizeof(buf),
     "{\"alt\":%.1f,\"vz\":%.1f,\"g\":%.2f,\"ax\":%.1f,\"ay\":%.1f,\"pitch\":%.1f,\"roll\":%.1f,\"yaw\":%.1f,"
     "\"px\":%.1f,\"py\":%.1f,\"lat\":%.6f,\"lng\":%.6f,\"sats\":%d,\"fix\":%s,"
     "\"state\":%u,\"met\":%lu,\"maxAlt\":%.1f,\"maxVz\":%.1f,\"maxG\":%.2f,\"temp\":%.1f,\"hum\":%.0f,\"press\":%.1f,\"sdErr\":%s,"
-    "\"sdOk\":%s,\"bmeOk\":%s,\"imuOk\":%s,\"log\":%d}",
-    posZ, velZ, totalG, bodyAx, bodyAy, pitch, roll, yaw,
-    posX, posY, lastValidLat, lastValidLng, currentSats,
-    gpsFix ? "true" : "false",
-    (unsigned)flightState, (unsigned long)met, maxAltitude, maxVelocityZ, maxGForce,
-    tempC, humidityPct, currentPressureHpa, sdError ? "true" : "false",
-    sdOk ? "true" : "false", bmeOk ? "true" : "false", imuOk ? "true" : "false",
-    (int)currentLogFile.substring(8, 10).toInt());
+    "\"sdOk\":%s,\"bmeOk\":%s,\"imuOk\":%s,\"log\":%u,"
+    "\"calOk\":%s,\"tilt\":%.1f,\"burn\":%s,\"eject\":%s,\"fast\":%s,\"pred\":%.1f,\"rssi\":%d,\"hdop\":%.1f,"
+    "\"density\":%.4f,\"dropped\":%lu}",
+    t.agl, t.vz, t.totalG, t.ax, t.ay, t.pitch, t.roll, t.yaw,
+    t.posX, t.posY, t.lat, t.lng, t.sats,
+    t.fix ? "true" : "false",
+    (unsigned)t.state, (unsigned long)t.met, t.rpt.maxAlt, t.rpt.maxVz, t.rpt.maxG,
+    t.tempC, t.humidity, t.pressure, sdError ? "true" : "false",
+    sdOk ? "true" : "false", bmeOk ? "true" : "false", imuOk ? "true" : "false", (unsigned)logNumber,
+    t.calOk ? "true" : "false", t.tilt, t.burnout ? "true" : "false", t.ejected ? "true" : "false",
+    (t.flags & FLAG_FAST_DESCENT) ? "true" : "false", t.predicted, rssi, t.hdop,
+    t.density, (unsigned long)droppedRows);
   server.send(200, "application/json", buf);
+}
+
+// Current flight once launched, otherwise the previous one from flash
+void handleReport() {
+  if (!isAuthenticated()) {
+    server.send(403, "text/plain", "FORBIDDEN");
+    return;
+  }
+  Telemetry t = latestTelemetry();
+  bool live = t.state != STATE_STANDBY;
+  const FlightReport& r = live ? t.rpt : lastReport;
+  char buf[640];
+  snprintf(buf, sizeof(buf),
+    "{\"live\":%s,\"log\":%u,\"alt\":%.1f,\"vz\":%.1f,\"mach\":%.3f,\"g\":%.2f,\"q\":%.0f,\"rod\":%.1f,\"spin\":%.0f,"
+    "\"burnout\":%ld,\"tilt\":%.1f,\"apogee\":%ld,\"delay\":%.1f,\"eject\":%ld,\"land\":%ld,\"descent\":%.1f,"
+    "\"drift\":%.1f,\"driftDeg\":%.0f,\"dist\":%.0f,\"bearing\":%.0f,\"flags\":%u,\"resets\":%u}",
+    live ? "true" : "false", (unsigned)r.logNum, r.maxAlt, r.maxVz, r.maxMach, r.maxG, r.maxQPa, r.rodExitSpeed, r.maxSpinDps,
+    (long)r.burnoutMs, r.burnoutTilt, (long)r.apogeeMs, r.bestDelay, (long)r.ejectMs, (long)r.landMs, r.descentRate,
+    r.driftSpeed, r.driftDeg, r.landDist, r.landDeg, (unsigned)r.flags, (unsigned)r.resets);
+  server.send(200, "application/json", buf);
+}
+
+// Whole flight at up to 10 points a second, so the graph has no gaps from lost Wi-Fi
+void handleTrace() {
+  if (!isAuthenticated()) {
+    server.send(403, "text/plain", "FORBIDDEN");
+    return;
+  }
+  if (flightState != STATE_LANDED) {
+    server.send(200, "application/json", "[]");
+    return;
+  }
+  String out;
+  out.reserve(traceLen * 32 + 2);
+  out = "[";
+  for (uint16_t i = 0; i < traceLen; i++) {
+    char p[64];
+    snprintf(p, sizeof(p), "%s[%lu,%.1f,%.1f,%.1f]", i ? "," : "", (unsigned long)trace[i].ms, trace[i].alt, trace[i].vz, trace[i].g);
+    out += p;
+  }
+  out += "]";
+  server.send(200, "application/json", out);
 }
 
 // ============================================================================
 // MODULAR FLIGHT COMPUTER SUBSYSTEMS
+// Everything from here to publishTelemetry() runs only inside sensorTask.
 // ============================================================================
 
+// Rotates a sensor reading so +Z points up the rocket, however the board is mounted
+xyzFloat applyMount(const xyzFloat& v) {
+  switch (upAxis * 2 + (upNegative ? 1 : 0)) {
+    case 0:  return xyzFloat(v.y, v.z, v.x);    // +X up
+    case 1:  return xyzFloat(v.z, v.y, -v.x);   // -X up
+    case 2:  return xyzFloat(v.z, v.x, v.y);    // +Y up
+    case 3:  return xyzFloat(v.x, v.z, -v.y);   // -Y up
+    case 5:  return xyzFloat(v.x, -v.y, -v.z);  // -Z up
+    default: return v;                          // +Z up
+  }
+}
+
+// autoOffsets() leaves the 5 Hz filter on, which hides the ignition and ejection spikes
+void configureImu() {
+  myMPU6500.setSampleRateDivider(0);
+  myMPU6500.setAccRange(MPU6500_ACC_RANGE_16G);
+  myMPU6500.setGyrRange(MPU6500_GYRO_RANGE_2000);
+  myMPU6500.setAccDLPF(MPU6500_DLPF_3);         // ~41 Hz, matched to the 100 Hz loop
+  myMPU6500.setGyrDLPF(MPU6500_DLPF_3);
+}
+
+// Rocket must be still and vertical. Takes about 1.5 s.
+void calibrateImu() {
+  myMPU6500.autoOffsets();
+  // autoOffsets() assumes +Z is up; undo that and find which axis really carries gravity
+  xyzFloat a = myMPU6500.getAccOffsets();
+  float v[3] = {a.x, a.y, a.z + RAW_PER_G};
+  upAxis = 0;
+  for (uint8_t i = 1; i < 3; i++) {
+    if (fabsf(v[i]) > fabsf(v[upAxis])) upAxis = i;
+  }
+  upNegative = v[upAxis] < 0.0f;
+  v[upAxis] -= upNegative ? -RAW_PER_G : RAW_PER_G;
+  myMPU6500.setAccOffsets(xyzFloat(v[0], v[1], v[2]));
+
+  xyzFloat g = myMPU6500.getGyrOffsets();
+  float maxOffsetG  = fmaxf(fabsf(v[0]), fmaxf(fabsf(v[1]), fabsf(v[2]))) / RAW_PER_G;
+  float maxGyroBias = fmaxf(fabsf(g.x), fmaxf(fabsf(g.y), fabsf(g.z))) / 131.0f;
+  calOk = maxOffsetG < CAL_MAX_OFFSET_G && maxGyroBias < CAL_MAX_GYRO_DPS;
+  configureImu();
+}
+
 void readSensors(float dt) {
-  if (bmeOk) {
+  static uint8_t baroTick = 0;
+  static float   baroDt   = 0.0f;
+  baroNew = false;
+  baroDt += dt;
+  if (bmeOk && ++baroTick >= BARO_EVERY_N) {
     prevPosZ = posZ;
     currentPressureHpa = bme.readPressure() / 100.0f;
-    posZ = bme.readAltitude(groundPressureHpa);
-    velZ = (posZ - prevPosZ) / dt;
+    posZ = 44330.0f * (1.0f - powf(currentPressureHpa / groundPressureHpa, 0.1903f));
+    velZ = (posZ - prevPosZ) / baroDt;
     tempC = bme.readTemperature();
     humidityPct = bme.readHumidity();
+    baroTick = 0;
+    baroDt = 0.0f;
+    baroNew = true;
   }
 
   if (imuOk) {
-    xyzFloat accel = myMPU6500.getGValues();
-    xyzFloat gyr   = myMPU6500.getGyrValues();
+    xyzFloat accel = applyMount(myMPU6500.getGValues());
+    xyzFloat gyr   = applyMount(myMPU6500.getGyrValues());
 
     bodyAx = accel.x * GRAVITY_MS2;
     bodyAy = accel.y * GRAVITY_MS2;
     bodyAz = accel.z * GRAVITY_MS2;
+    gyroX = gyr.x; gyroY = gyr.y; gyroZ = gyr.z;
     totalG = sqrtf(accel.x * accel.x + accel.y * accel.y + accel.z * accel.z);
-
-    float accelRoll  = atan2f(accel.y, accel.z) * RAD_TO_DEG;
-    float accelPitch = atan2f(-accel.x, sqrtf(accel.y * accel.y + accel.z * accel.z)) * RAD_TO_DEG;
-
-    // In flight the accelerometer reads thrust and drag, not gravity, so use the gyro alone
-    if (flightState == STATE_FLIGHT || flightState == STATE_APOGEE) {
-      roll  += gyr.x * dt;
-      pitch += gyr.y * dt;
-    } else {
-      roll  = COMP_FILTER_GYRO_WEIGHT * (roll  + gyr.x * dt) + COMP_FILTER_ACCEL_WEIGHT * accelRoll;
-      pitch = COMP_FILTER_GYRO_WEIGHT * (pitch + gyr.y * dt) + COMP_FILTER_ACCEL_WEIGHT * accelPitch;
-    }
-
-    if (fabsf(gyr.z) > GYRO_YAW_DEADBAND_DPS) {
-      yaw += gyr.z * dt;
-      if (yaw > 180.0f)  yaw -= 360.0f;
-      if (yaw < -180.0f) yaw += 360.0f;
-    }
-
-    float pitchRad = pitch * DEG_TO_RAD;
-    float rollRad  = roll * DEG_TO_RAD;
-    float earthAz  = (-sinf(pitchRad) * bodyAx) +
-                     (sinf(rollRad) * cosf(pitchRad) * bodyAy) +
-                     (cosf(rollRad) * cosf(pitchRad) * bodyAz);
-    netVerticalAccel = earthAz - GRAVITY_MS2;
   }
 }
 
-void updateLaunchDetection() {
+// Sets attitude from gravity alone (rocket must be at rest)
+void levelAttitude() {
+  float r = atan2f(bodyAy, bodyAz) * 0.5f;
+  float p = atan2f(-bodyAx, sqrtf(bodyAy * bodyAy + bodyAz * bodyAz)) * 0.5f;
+  qw = cosf(p) * cosf(r);
+  qx = cosf(p) * sinf(r);
+  qy = sinf(p) * cosf(r);
+  qz = -sinf(p) * sinf(r);
+}
+
+// The accelerometer only shows "down" at rest, so in flight the gyro works alone
+void updateAttitude(float dt) {
+  if (!imuOk) return;
+  float upX = 2.0f * (qx * qz - qw * qy);
+  float upY = 2.0f * (qy * qz + qw * qx);
+  float upZ = 1.0f - 2.0f * (qx * qx + qy * qy);
+
+  float wx = gyroX * DEG_TO_RAD, wy = gyroY * DEG_TO_RAD, wz = gyroZ * DEG_TO_RAD;
+  bool grounded = flightState == STATE_STANDBY || flightState == STATE_LANDED;
+  if (grounded && fabsf(totalG - 1.0f) < 0.1f) {
+    float inv = ATTITUDE_LEVEL_GAIN / (totalG * GRAVITY_MS2);
+    wx += (bodyAy * upZ - bodyAz * upY) * inv;
+    wy += (bodyAz * upX - bodyAx * upZ) * inv;
+    wz += (bodyAx * upY - bodyAy * upX) * inv;
+  }
+
+  float h = 0.5f * dt;
+  float w = qw - h * (qx * wx + qy * wy + qz * wz);
+  float x = qx + h * (qw * wx + qy * wz - qz * wy);
+  float y = qy + h * (qw * wy - qx * wz + qz * wx);
+  float z = qz + h * (qw * wz + qx * wy - qy * wx);
+  float n = 1.0f / sqrtf(w * w + x * x + y * y + z * z);
+  qw = w * n; qx = x * n; qy = y * n; qz = z * n;
+
+  upX = 2.0f * (qx * qz - qw * qy);
+  upY = 2.0f * (qy * qz + qw * qx);
+  upZ = 1.0f - 2.0f * (qx * qx + qy * qy);
+  roll    = atan2f(upY, upZ) * RAD_TO_DEG;
+  pitch   = atan2f(-upX, sqrtf(upY * upY + upZ * upZ)) * RAD_TO_DEG;
+  yaw     = atan2f(2.0f * (qw * qz + qx * qy), 1.0f - 2.0f * (qy * qy + qz * qz)) * RAD_TO_DEG;
+  tiltDeg = acosf(constrain(upZ, -1.0f, 1.0f)) * RAD_TO_DEG;
+
+  // Strip gravity from the horizontal body axes (raw, no deadband)
+  rawLinAx = bodyAx - GRAVITY_MS2 * upX;
+  rawLinAy = bodyAy - GRAVITY_MS2 * upY;
+  netVerticalAccel = bodyAx * upX + bodyAy * upY + bodyAz * upZ - GRAVITY_MS2;
+}
+
+void resetAltitudeFilter() {
+  kfH = posZ;
+  kfV = 0.0f;
+  kfP00 = 1.0f; kfP01 = 0.0f; kfP11 = 1.0f;
+  padAlt = posZ;
+  aglM = 0.0f;
+}
+
+// Two-state Kalman filter: accelerometer drives it at 100 Hz, barometer corrects it at 20 Hz
+void updateAltitudeFilter(float dt) {
+  // Once the rocket is tumbling or under a parachute its attitude is unknown: barometer only
+  bool useImu = imuOk && attitudeValid;
+  float a     = useImu ? netVerticalAccel : 0.0f;
+  float sigma = useImu ? 2.0f : (flightState != STATE_FLIGHT ? 5.0f : (imuOk ? 15.0f : 30.0f));
+
+  if (!bmeOk) {
+    if (flightState == STATE_STANDBY && launchSampleCnt == 0) a = kfV = 0.0f;   // nothing corrects drift on the pad
+    if (flightState == STATE_FLIGHT && !useImu) a = -GRAVITY_MS2;               // assume a free coast to apogee
+  }
+
+  kfH += kfV * dt + 0.5f * a * dt * dt;
+  kfV += a * dt;
+  float q = sigma * sigma * dt * dt;
+  kfP00 += dt * (2.0f * kfP01 + dt * kfP11) + 0.25f * q * dt * dt;
+  kfP01 += dt * kfP11 + 0.5f * q * dt;
+  kfP11 += q;
+
+  if (baroNew) {
+    static uint8_t rejected = 0;
+    float innov = posZ - kfH;
+    // An ejection charge briefly pressurises the bay; ignore up to 0.5 s of impossible readings
+    if (fabsf(innov) > BARO_GATE_M && rejected < 10) {
+      rejected++;
+    } else {
+      rejected = 0;
+      float s  = kfP00 + BARO_NOISE_M * BARO_NOISE_M;
+      float k0 = kfP00 / s, k1 = kfP01 / s;
+      kfH += k0 * innov;
+      kfV += k1 * innov;
+      kfP11 -= k1 * kfP01;
+      kfP01 -= k0 * kfP01;
+      kfP00 -= k0 * kfP00;
+    }
+  }
+
+  // Follow slow pressure drift on the pad so altitude is measured from the launch moment
+  if (flightState == STATE_STANDBY && launchSampleCnt == 0) {
+    padAlt += (kfH - padAlt) * dt / PAD_TRACK_SEC;
+  }
+  aglM = kfH - padAlt;
+}
+
+float airDensity() {
+  float vapourPa = humidityPct * 6.112f * expf(17.62f * tempC / (243.12f + tempC));   // RH% * hPa = Pa
+  float kelvin = tempC + 273.15f;
+  return (currentPressureHpa * 100.0f - vapourPa) / (287.05f * kelvin) + vapourPa / (461.495f * kelvin);
+}
+
+void updateLaunchDetection(float dt) {
   if (flightState != STATE_STANDBY) return;
 
   bool verticalSpike = imuOk && (netVerticalAccel > LAUNCH_ACCEL_THRESH_MS2);
-  bool baroClimb     = bmeOk && (posZ > LAUNCH_ALT_BACKUP_M) && (velZ > LAUNCH_VZ_BACKUP_MS);
+  bool baroClimb     = bmeOk && (aglM > LAUNCH_ALT_BACKUP_M) && (kfV > LAUNCH_VZ_BACKUP_MS);
 
-  if (verticalSpike || baroClimb) {
-    launchSampleCnt++;
-    if (launchSampleCnt >= LAUNCH_CONFIRM_SAMPLES) {
-      flightState = STATE_FLIGHT;
-      launchMs = millis();
-      Serial.println(">> [EVENT] LIFTOFF CONFIRMED");
-    }
-  } else {
+  if (!verticalSpike && !baroClimb) {
     launchSampleCnt = 0;
+    return;
+  }
+  if (launchSampleCnt == 0) {
+    launchMs = millis();
+    memset(&rpt, 0, sizeof(rpt));
+    rpt.maxG = 1.0f;
+    rodV = rodH = 0.0f;
+  }
+  if (totalG > rpt.maxG) rpt.maxG = totalG;
+
+  if (++launchSampleCnt >= LAUNCH_CONFIRM_SAMPLES) {
+    flightState = STATE_FLIGHT;
+    rpt.logNum = logNumber;
+    padTempC = tempC;
+    padDensity = airDensity();
+    burnoutCnt = apogeeCnt = 0;
+    stillStartMs = altStillStartMs = chuteRefMs = 0;
+    slowG = totalG;
+    predictedApogee = 0.0f;
+    apogeeHadFix = false;
+    traceLen = 0;
+    traceEvery = 10;
+    if (gpsFix) {
+      originLat = lastValidLat;
+      originLng = lastValidLng;
+      hasOrigin = true;
+    }
+    Serial.println(">> [EVENT] LIFTOFF CONFIRMED");
   }
 }
 
+// Speed when the rocket has travelled one rod length, from the accelerometer alone
+void updateRodExit(float dt) {
+  bool rising = launchSampleCnt > 0 && (flightState == STATE_STANDBY || flightState == STATE_FLIGHT);
+  if (!imuOk || !rising || rpt.rodExitSpeed > 0.0f) return;
+  rodV += netVerticalAccel * dt;
+  rodH += rodV * dt;
+  if (rodH >= LAUNCH_ROD_M) rpt.rodExitSpeed = rodV;
+}
+
 void updateDeadReckoning(float dt) {
-  if (!imuOk) return;
-  if (flightState == STATE_LANDED) return;
+  if (!imuOk || flightState == STATE_LANDED) return;
 
-  // Strip gravity tilt projection from horizontal body axes (raw, no deadband)
-  float pitchRad = pitch * DEG_TO_RAD;
-  float rollRad  = roll * DEG_TO_RAD;
-  rawLinAx = bodyAx + GRAVITY_MS2 * sinf(pitchRad);
-  rawLinAy = bodyAy - GRAVITY_MS2 * sinf(rollRad) * cosf(pitchRad);
-
-  if (fabsf(rawLinAx) < ACCEL_NOISE_FLOOR_MS2) rawLinAx = 0.0f;
-  if (fabsf(rawLinAy) < ACCEL_NOISE_FLOOR_MS2) rawLinAy = 0.0f;
-
-  // Rotate linear acceleration into Earth X/Y frame via yaw
-  float yawRad = yaw * DEG_TO_RAD;
-  float earthAx = rawLinAx * cosf(yawRad) - rawLinAy * sinf(yawRad);
-  float earthAy = rawLinAx * sinf(yawRad) + rawLinAy * cosf(yawRad);
-
-  velX += earthAx * dt;
-  velY += earthAy * dt;
+  if (attitudeValid) {
+    // Rotate linear acceleration into the level frame via heading
+    float yawRad = yaw * DEG_TO_RAD;
+    velX += (rawLinAx * cosf(yawRad) - rawLinAy * sinf(yawRad)) * dt;
+    velY += (rawLinAx * sinf(yawRad) + rawLinAy * cosf(yawRad)) * dt;
+  } else if (gpsFix) {
+    velX = gps.speed.mps() * sinf(gps.course.deg() * DEG_TO_RAD);
+    velY = gps.speed.mps() * cosf(gps.course.deg() * DEG_TO_RAD);
+  }
   posX += velX * dt;
   posY += velY * dt;
 }
@@ -1114,91 +1546,439 @@ void updateGPSFusion() {
 
     posX = GPS_FUSION_ALPHA * gpsX + (1.0f - GPS_FUSION_ALPHA) * posX;
     posY = GPS_FUSION_ALPHA * gpsY + (1.0f - GPS_FUSION_ALPHA) * posY;
-
-    static uint32_t lastFlashSaveMs = 0;
-    if ((flightState == STATE_APOGEE || flightState == STATE_LANDED) &&
-        (millis() - lastFlashSaveMs > 5000)) {
-      prefs.putDouble("lat", lastValidLat);
-      prefs.putDouble("lng", lastValidLng);
-      lastFlashSaveMs = millis();
-    }
   } else {
     currentSats = 0;
   }
 }
 
-void updateFlightState() {
-  if (flightState == STATE_FLIGHT) {
-    if (posZ > maxAltitude)   maxAltitude  = posZ;
-    if (velZ > maxVelocityZ)  maxVelocityZ = velZ;
-    if (totalG > maxGForce)   maxGForce    = totalG;
+// Coasting, the accelerometer reads pure drag, which is all that is needed to predict apogee
+void predictApogee() {
+  float v = fmaxf(kfV, 0.0f);
+  float x = fmaxf(-bodyAz / GRAVITY_MS2, 0.0001f);   // drag as a fraction of weight
+  predictedApogee   = aglM + v * v / (2.0f * GRAVITY_MS2) * logf(1.0f + x) / x;
+  predictedCoastSec = v / GRAVITY_MS2 * atanf(sqrtf(x)) / sqrtf(x);
+}
 
-    if (maxAltitude > APOGEE_MIN_ALT_M && velZ < APOGEE_DESCENT_VZ_MS) {
-      flightState = STATE_APOGEE;
-      Serial.printf(">> [EVENT] APOGEE DETECTED AT %.1f m\n", maxAltitude);
+void detectEjection(int32_t met) {
+  slowG += (totalG - slowG) * 0.1f;
+  if (!imuOk || rpt.ejectMs != 0) return;
+  bool coasting = rpt.burnoutMs != 0 || flightState == STATE_APOGEE;
+  // The height limit stops a hard landing being mistaken for the ejection charge
+  if (coasting && aglM > 0.2f * rpt.maxAlt && totalG - slowG > EJECT_JUMP_G) {
+    rpt.ejectMs = met;
+    if (flightState == STATE_FLIGHT) {   // Early: work out when it would have peaked without the parachute
+      rpt.bestDelay = (met - rpt.burnoutMs) / 1000.0f + predictedCoastSec;
     }
-  } else if (flightState == STATE_APOGEE) {
-    if (posZ > maxAltitude) maxAltitude = posZ;
-
-    bool isStillG  = !imuOk || (fabsf(totalG - 1.0f) < LANDED_G_TOLERANCE);
-    bool isStillAlt = !bmeOk || stillStartMs == 0 || (fabsf(posZ - stillRefAlt) < LANDED_ALT_TOLERANCE_M);
-
-    if (isStillG && isStillAlt) {
-      if (stillStartMs == 0) {
-        stillStartMs = millis();
-        stillRefAlt = posZ;
-      }
-      if (millis() - stillStartMs > LANDING_STILL_MS) {
-        flightState = STATE_LANDED;
-        touchdownMs = millis();
-        Serial.println(">> [EVENT] TOUCHDOWN CONFIRMED");
-      }
-    } else {
-      stillStartMs = 0;
-    }
+    attitudeValid = false;
+    chuteRefMs = 0;
+    Serial.printf(">> [EVENT] EJECTION AT T+%.2f s\n", met / 1000.0f);
   }
 }
 
-void logTelemetryRow(uint32_t nowMs) {
-  if (!sdOk) return;
+void recordTrace() {
+  static uint8_t tick = 0;
+  if (++tick < traceEvery) return;
+  tick = 0;
+  if (traceLen == TRACE_MAX) {      // Full: keep every second point and halve the rate
+    for (uint16_t i = 0; i < TRACE_MAX / 2; i++) trace[i] = trace[i * 2];
+    traceLen = TRACE_MAX / 2;
+    traceEvery *= 2;
+  }
+  trace[traceLen++] = {(uint32_t)(millis() - launchMs), aglM, kfV, totalG};
+}
+
+void updateFlightState() {
+  if (flightState != STATE_FLIGHT && flightState != STATE_APOGEE) return;
+
+  uint32_t nowMs = millis();
+  int32_t met = nowMs - launchMs;
+  if (aglM > rpt.maxAlt) rpt.maxAlt = aglM;
+  if (imuOk && fmaxf(fabsf(bodyAx), fmaxf(fabsf(bodyAy), fabsf(bodyAz))) > ACCEL_CLIP_G * GRAVITY_MS2) {
+    rpt.flags |= FLAG_ACCEL_CLIPPED;
+  }
+  detectEjection(met);
+  recordTrace();
+
+  if (flightState == STATE_FLIGHT) {
+    if (totalG > rpt.maxG)           rpt.maxG = totalG;
+    if (rpt.ejectMs == 0 && fabsf(gyroZ) > rpt.maxSpinDps) rpt.maxSpinDps = fabsf(gyroZ);
+    if (kfV > rpt.maxVz) {
+      rpt.maxVz   = kfV;
+      rpt.maxMach = kfV / (331.3f * sqrtf(1.0f + padTempC / 273.15f));
+      rpt.maxQPa  = 0.5f * padDensity * kfV * kfV;
+    }
+
+    // Thrust pushes the sensor up the rocket; once drag takes over the reading turns negative
+    if (imuOk && rpt.burnoutMs == 0) {
+      burnoutCnt = (bodyAz < 0.0f) ? burnoutCnt + 1 : 0;
+      if (burnoutCnt >= BURNOUT_CONFIRM_SAMPLES) {
+        rpt.burnoutMs   = met - BURNOUT_CONFIRM_SAMPLES * 10;
+        rpt.burnoutAlt  = aglM;
+        rpt.burnoutTilt = tiltDeg;
+        Serial.printf(">> [EVENT] BURNOUT AT T+%.2f s\n", rpt.burnoutMs / 1000.0f);
+      }
+    }
+    if (rpt.burnoutMs != 0 && rpt.ejectMs == 0) predictApogee();
+
+    apogeeCnt = (kfV < 0.0f) ? apogeeCnt + 1 : 0;
+    if (rpt.maxAlt > APOGEE_MIN_ALT_M && apogeeCnt >= APOGEE_CONFIRM_SAMPLES) {
+      flightState = STATE_APOGEE;
+      attitudeValid = false;
+      rpt.apogeeMs = met - APOGEE_CONFIRM_SAMPLES * 10;
+      predictedApogee = rpt.maxAlt;
+      if (rpt.burnoutMs != 0 && rpt.ejectMs == 0) rpt.bestDelay = (rpt.apogeeMs - rpt.burnoutMs) / 1000.0f;
+      apogeeHadFix = gpsFix;
+      apogeeLat = lastValidLat;
+      apogeeLng = lastValidLng;
+      Serial.printf(">> [EVENT] APOGEE DETECTED AT %.1f m\n", rpt.maxAlt);
+    } else if (bmeOk && rpt.resets == 0 && met > FALSE_LAUNCH_MS && rpt.maxAlt < APOGEE_MIN_ALT_M) {
+      flightState = STATE_STANDBY;    // A knock on the pad, not a launch
+      launchSampleCnt = 0;
+      attitudeValid = true;
+      predictedApogee = 0.0f;
+      memset(&rpt, 0, sizeof(rpt));
+      Serial.println(">> [EVENT] FALSE LAUNCH, BACK TO STANDBY");
+    }
+    return;
+  }
+
+  // Descent
+  int32_t openMs = max(rpt.apogeeMs, rpt.ejectMs) + CHUTE_OPEN_MS;
+  if (chuteRefMs == 0 && met > openMs) {
+    chuteRefMs = met;
+    chuteRefAlt = aglM;
+  }
+  if (met > openMs && kfV < -FAST_DESCENT_MS) rpt.flags |= FLAG_FAST_DESCENT;
+
+  float spin = sqrtf(gyroX * gyroX + gyroY * gyroY + gyroZ * gyroZ);
+  bool isStillImu = !imuOk || (fabsf(totalG - 1.0f) < LANDED_G_TOLERANCE && spin < LANDED_SPIN_DPS);
+  bool isStillAlt = !bmeOk || stillStartMs == 0 || fabsf(kfH - stillRefAlt) < LANDED_ALT_TOLERANCE_M;
+  if (!isStillImu || !isStillAlt) {
+    stillStartMs = 0;
+  } else if (stillStartMs == 0) {
+    stillStartMs = nowMs;
+    stillRefAlt = kfH;
+  }
+  // Swinging in a tree or dragged by the parachute: steady altitude alone is enough, given longer
+  if (altStillStartMs == 0 || fabsf(kfH - altStillRef) > 2.0f) {
+    altStillStartMs = nowMs;
+    altStillRef = kfH;
+  }
+
+  uint32_t landedAt = 0;
+  if (stillStartMs != 0 && nowMs - stillStartMs > LANDING_STILL_MS) landedAt = stillStartMs;
+  else if (bmeOk && nowMs - altStillStartMs > LANDING_ALT_STILL_MS) landedAt = altStillStartMs;
+  if (landedAt == 0) return;
+
+  flightState = STATE_LANDED;
+  rpt.landMs = landedAt - launchMs;
+  if (bmeOk && chuteRefMs != 0 && rpt.landMs - chuteRefMs > 1000) {
+    rpt.descentRate = (chuteRefAlt - aglM) * 1000.0f / (rpt.landMs - chuteRefMs);
+  }
+  if (gpsFix && hasOrigin) {
+    rpt.landDist = TinyGPSPlus::distanceBetween(originLat, originLng, lastValidLat, lastValidLng);
+    rpt.landDeg  = TinyGPSPlus::courseTo(originLat, originLng, lastValidLat, lastValidLng);
+    if (apogeeHadFix && rpt.landMs - rpt.apogeeMs > 3000) {
+      rpt.driftSpeed = TinyGPSPlus::distanceBetween(apogeeLat, apogeeLng, lastValidLat, lastValidLng) *
+                       1000.0f / (rpt.landMs - rpt.apogeeMs);
+      rpt.driftDeg   = TinyGPSPlus::courseTo(apogeeLat, apogeeLng, lastValidLat, lastValidLng);
+    }
+  }
+  rpt.lat = lastValidLat;
+  rpt.lng = lastValidLng;
+  Serial.println(">> [EVENT] TOUCHDOWN CONFIRMED");
+}
+
+// Kept in RTC memory, which survives a brownout or crash, so a mid-air reset can carry on
+void saveResumePoint() {
+  if (flightState != STATE_FLIGHT && flightState != STATE_APOGEE) {
+    resume.magic = 0;
+    return;
+  }
+  resume.state = flightState;
+  resume.metMs = millis() - launchMs;
+  resume.groundPressureHpa = groundPressureHpa;
+  resume.padAlt = padAlt;
+  resume.kfV = kfV;
+  resume.padTempC = padTempC;
+  resume.padDensity = padDensity;
+  resume.originLat = originLat;
+  resume.originLng = originLng;
+  resume.hasOrigin = hasOrigin;
+  resume.upAxis = upAxis;
+  resume.upNegative = upNegative;
+  resume.calOk = calOk;
+  xyzFloat a = myMPU6500.getAccOffsets(), g = myMPU6500.getGyrOffsets();
+  resume.accOffset[0] = a.x; resume.accOffset[1] = a.y; resume.accOffset[2] = a.z;
+  resume.gyrOffset[0] = g.x; resume.gyrOffset[1] = g.y; resume.gyrOffset[2] = g.z;
+  resume.rpt = rpt;
+  resume.magic = RESUME_MAGIC;
+}
+
+bool canResume() {
+  esp_reset_reason_t why = esp_reset_reason();
+  bool crashed = why == ESP_RST_BROWNOUT || why == ESP_RST_PANIC || why == ESP_RST_INT_WDT ||
+                 why == ESP_RST_TASK_WDT || why == ESP_RST_WDT;
+  return crashed && resume.magic == RESUME_MAGIC &&
+         (resume.state == STATE_FLIGHT || resume.state == STATE_APOGEE);
+}
+
+void restoreFlight() {
+  flightState = (FlightState)resume.state;
+  launchMs = millis() - resume.metMs;
+  groundPressureHpa = resume.groundPressureHpa;
+  padTempC = resume.padTempC;
+  padDensity = resume.padDensity;
+  originLat = resume.originLat;
+  originLng = resume.originLng;
+  hasOrigin = resume.hasOrigin;
+  upAxis = resume.upAxis;
+  upNegative = resume.upNegative;
+  calOk = resume.calOk;
+  myMPU6500.setAccOffsets(xyzFloat(resume.accOffset[0], resume.accOffset[1], resume.accOffset[2]));
+  myMPU6500.setGyrOffsets(xyzFloat(resume.gyrOffset[0], resume.gyrOffset[1], resume.gyrOffset[2]));
+  rpt = resume.rpt;
+  rpt.resets++;
+  if (bmeOk) {
+    posZ = 44330.0f * (1.0f - powf(bme.readPressure() / 100.0f / groundPressureHpa, 0.1903f));
+  }
+  resetAltitudeFilter();
+  kfV = resume.kfV;
+  kfP11 = 100.0f;
+  padAlt = resume.padAlt;
+  attitudeValid = false;    // Rotation during the reset is unknown
+}
+
+void zeroSensors() {
+  if (bmeOk) groundPressureHpa = bme.readPressure() / 100.0f;
+  if (imuOk) {
+    calibrateImu();
+    delay(50);              // Let the wider filter fill before levelling
+    readSensors(0.0f);
+    levelAttitude();
+  }
+  posX = posY = posZ = prevPosZ = 0.0f;
+  velX = velY = velZ = 0.0f;
+  resetAltitudeFilter();
+  launchSampleCnt = 0;
+  attitudeValid = true;
+  hasOrigin = false;
+
+  if (gps.location.isValid()) {
+    originLat = gps.location.lat();
+    originLng = gps.location.lng();
+    lastValidLat = originLat;
+    lastValidLng = originLng;
+    hasOrigin = true;
+  }
+  Serial.println(">> [CMD] SENSORS ZEROED");
+}
+
+void publishTelemetry() {
+  Telemetry t;
+  t.ms = millis();
+  t.met = flightState == STATE_STANDBY ? 0 : flightState == STATE_LANDED ? rpt.landMs : t.ms - launchMs;
+  t.state = flightState;
+  t.fix = gpsFix;
+  t.calOk = calOk;
+  t.flags = rpt.flags;
+  t.burnout = rpt.burnoutMs != 0;
+  t.ejected = rpt.ejectMs != 0;
+  t.sats = currentSats;
+  t.lat = lastValidLat; t.lng = lastValidLng;
+  t.posX = posX; t.posY = posY; t.rawAlt = posZ; t.rawVz = velZ;
+  t.agl = aglM; t.vz = kfV; t.predicted = predictedApogee;
+  t.totalG = totalG; t.linAx = rawLinAx; t.linAy = rawLinAy;
+  t.ax = bodyAx; t.ay = bodyAy; t.az = bodyAz;
+  t.gx = gyroX; t.gy = gyroY; t.gz = gyroZ;
+  t.pitch = pitch; t.roll = roll; t.yaw = yaw; t.tilt = tiltDeg;
+  t.tempC = tempC; t.humidity = humidityPct; t.pressure = currentPressureHpa;
+  t.density = airDensity();
+  t.gpsAlt = gps.altitude.meters();
+  t.gpsSpeed = gps.speed.mps();
+  t.hdop = gps.hdop.hdop();
+  t.rpt = rpt;
+
+  portENTER_CRITICAL(&telemMux);
+  telem = t;
+  portEXIT_CRITICAL(&telemMux);
+
+  if (!logQueue) return;
+  const LogRow& row = t;
+  if (xQueueSend(logQueue, &row, 0) != pdTRUE) {   // Full: drop the oldest row, never stall the sensors
+    static LogRow discard;
+    xQueueReceive(logQueue, &discard, 0);
+    xQueueSend(logQueue, &row, 0);
+    if (flightState != STATE_STANDBY) droppedRows = droppedRows + 1;
+  }
+}
+
+void sensorTick(float dt) {
+  static uint8_t gpsTick = 0;
+  readSensors(dt);
+  updateAttitude(dt);
+  updateAltitudeFilter(dt);
+  updateLaunchDetection(dt);
+  updateRodExit(dt);
+  updateDeadReckoning(dt);
+  if (++gpsTick >= GPS_EVERY_N) {
+    gpsTick = 0;
+    updateGPSFusion();
+  }
+  updateFlightState();
+  saveResumePoint();
+  publishTelemetry();
+}
+
+// Highest priority, so Wi-Fi pages and SD writes can no longer delay a sensor reading
+void sensorTask(void*) {
+  esp_task_wdt_add(NULL);
+  TickType_t wake = xTaskGetTickCount();
+  uint32_t lastUs = micros();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(SENSOR_INTERVAL_MS));
+    esp_task_wdt_reset();
+    while (Serial2.available() > 0) gps.encode(Serial2.read());
+
+    if (zeroRequested) {
+      zeroRequested = false;
+      if (flightState == STATE_STANDBY) zeroSensors();
+      wake = xTaskGetTickCount();
+      lastUs = micros();
+      continue;
+    }
+
+    uint32_t nowUs = micros();
+    float dt = microsDelta(nowUs, lastUs) / 1e6f;
+    lastUs = nowUs;
+    if (dt > 0.5f) dt = SENSOR_INTERVAL_MS / 1000.0f;
+    sensorTick(dt);
+  }
+}
+
+// ============================================================================
+// SD CARD & FLASH STORAGE (runs only inside loggerTask)
+// ============================================================================
+void flushLog() {
+  if (logLen == 0) return;
+  File f = SD.open(currentLogFile, FILE_APPEND);
+  size_t written = 0;
+  if (f) {
+    written = f.write((const uint8_t*)logBuf, logLen);
+    f.close();
+  }
+  if (written != logLen) sdError = true;
+  logLen = 0;
+}
+
+void logTelemetryRow(const LogRow& t) {
+  if (LOG_BUF_SIZE - logLen < LOG_ROW_MAX) flushLog();
 
   char latStr[16] = "";
   char lngStr[16] = "";
-  if (gpsFix) {
-    snprintf(latStr, sizeof(latStr), "%.6f", lastValidLat);
-    snprintf(lngStr, sizeof(lngStr), "%.6f", lastValidLng);
+  if (t.fix) {
+    snprintf(latStr, sizeof(latStr), "%.6f", t.lat);
+    snprintf(lngStr, sizeof(lngStr), "%.6f", t.lng);
   }
+  // The first 16 columns are unchanged, so older spreadsheets still work
+  int n = snprintf(logBuf + logLen, LOG_BUF_SIZE - logLen,
+                   "%lu,%u,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.0f,"
+                   "%.2f,%.2f,%.1f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.2f,%d,%.1f,%.1f,%.1f,%d,%d,%u\n",
+                   (unsigned long)t.ms, (unsigned)t.state, latStr, lngStr,
+                   t.posX, t.posY, t.rawAlt, t.rawVz, t.totalG,
+                   t.linAx, t.linAy, t.pitch, t.roll, t.yaw, t.tempC, t.humidity,
+                   t.agl, t.vz, t.predicted, t.ax, t.ay, t.az, t.gx, t.gy, t.gz, t.tilt, t.pressure,
+                   t.sats, t.gpsAlt, t.gpsSpeed, t.hdop,
+                   t.burnout, t.ejected, (unsigned)t.flags);
+  if (n > 0) logLen = min(logLen + (size_t)n, LOG_BUF_SIZE - 1);
+}
 
-  size_t rem = LOG_BUF_SIZE - logLen;
-  if (rem > 1) {
-    int n = snprintf(logBuf + logLen, rem,
-                     "%lu,%u,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.0f\n",
-                     (unsigned long)nowMs, (unsigned)flightState, latStr, lngStr,
-                     posX, posY, posZ, velZ, totalG,
-                     rawLinAx, rawLinAy, pitch, roll, yaw, tempC, humidityPct);
-    if (n > 0) {
-      if ((size_t)n < rem) {
-        logLen += (size_t)n;
-      } else {
-        logLen = LOG_BUF_SIZE - 1;
-        logBuf[logLen] = '\0';
-      }
-    }
+void appendFlightSummary(const FlightReport& r) {
+  bool isNew = !SD.exists(SUMMARY_FILE);
+  File f = SD.open(SUMMARY_FILE, FILE_APPEND);
+  if (!f) {
+    sdError = true;
+    return;
   }
+  if (isNew) {
+    f.println("log,apogee_m,max_speed_ms,max_mach,max_q_pa,max_g,rod_exit_ms,max_spin_dps,burnout_s,burnout_alt_m,"
+              "burnout_tilt_deg,apogee_s,ejection_s,best_delay_s,landing_s,descent_ms,wind_drift_ms,wind_drift_to_deg,"
+              "landing_dist_m,landing_bearing_deg,lat,lng,flags,resets");
+  }
+  f.printf("%u,%.1f,%.1f,%.3f,%.0f,%.2f,%.1f,%.0f,%.2f,%.1f,%.1f,%.2f,%.2f,%.1f,%.2f,%.1f,%.1f,%.0f,%.0f,%.0f,%.6f,%.6f,%u,%u\n",
+           (unsigned)r.logNum, r.maxAlt, r.maxVz, r.maxMach, r.maxQPa, r.maxG, r.rodExitSpeed, r.maxSpinDps,
+           r.burnoutMs / 1000.0f, r.burnoutAlt, r.burnoutTilt, r.apogeeMs / 1000.0f, r.ejectMs / 1000.0f, r.bestDelay,
+           r.landMs / 1000.0f, r.descentRate, r.driftSpeed, r.driftDeg, r.landDist, r.landDeg,
+           r.lat, r.lng, (unsigned)r.flags, (unsigned)r.resets);
+  f.close();
+}
 
-  if (logLen > 0 && ((nowMs - lastLogFlushMs >= LOG_FLUSH_INTERVAL_MS) || (logLen >= LOG_BUF_SIZE - 130))) {
-    File f = SD.open(currentLogFile, FILE_APPEND);
-    if (f) {
-      size_t written = f.write((const uint8_t*)logBuf, logLen);
-      f.flush();
-      f.close();
-      if (written != logLen) sdError = true;
-    } else {
-      sdError = true;
-    }
-    logLen = 0;
+// Handles the rows waiting in the queue, then anything due for flash
+void loggerTick() {
+  static LogRow t;
+  static uint32_t rowCount = 0;
+  static uint32_t lastFlashSaveMs = 0;
+  static uint8_t  savedState = STATE_STANDBY;
+
+  // On the pad the newest second stays queued, so a launch is logged at full rate from 1 s before it
+  Telemetry now = latestTelemetry();
+  UBaseType_t keep = now.state == STATE_STANDBY ? PRELAUNCH_ROWS : 0;
+  while (uxQueueMessagesWaiting(logQueue) > keep && xQueueReceive(logQueue, &t, 0) == pdTRUE) {
+    uint32_t every = now.state == STATE_STANDBY ? 10 : t.state == STATE_LANDED ? 100 : 1;
+    if (sdOk && rowCount++ % every == 0) logTelemetryRow(t);
+  }
+  uint32_t nowMs = millis();
+  if (nowMs - lastLogFlushMs >= LOG_FLUSH_INTERVAL_MS) {
+    flushLog();
     lastLogFlushMs = nowMs;
   }
+
+  bool descending = now.state == STATE_APOGEE || now.state == STATE_LANDED;
+  bool changed = now.state != savedState;
+  if (descending && (changed || nowMs - lastFlashSaveMs > 5000)) {
+    if (now.fix) {
+      prefs.putDouble("lat", now.lat);
+      prefs.putDouble("lng", now.lng);
+    }
+    if (changed || now.state == STATE_APOGEE) prefs.putBytes("report", &now.rpt, sizeof(now.rpt));
+    lastFlashSaveMs = nowMs;
+  }
+  if (changed && now.state == STATE_LANDED && sdOk) appendFlightSummary(now.rpt);
+  savedState = now.state;
+}
+
+void loggerTask(void*) {
+  for (;;) {
+    loggerTick();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// ============================================================================
+// STATUS LIGHT
+// ============================================================================
+bool padReady(const Telemetry& t) {
+  return bmeOk && imuOk && sdOk && !sdError && t.calOk && t.tilt < PAD_MAX_TILT_DEG;
+}
+
+// Pad: one short blink every 2 s = ready, rapid = not ready. Flight: solid.
+// Landed: blinks out peak altitude in metres, digit by digit (ten blinks = 0).
+bool statusLight(const Telemetry& t) {
+  if (t.state == STATE_STANDBY) return padReady(t) ? t.ms % 2000 < 100 : t.ms % 200 < 100;
+  if (t.state != STATE_LANDED) return true;
+
+  char digits[8];
+  snprintf(digits, sizeof(digits), "%d", (int)lroundf(t.rpt.maxAlt));
+  uint32_t total = 2500;
+  for (char* c = digits; *c; c++) total += (*c == '0' ? 10 : *c - '0') * 400 + 1000;
+  uint32_t at = t.ms % total;
+  for (char* c = digits; *c; c++) {
+    uint32_t blinks = (*c == '0' ? 10 : *c - '0') * 400;
+    if (at < blinks) return at % 400 < 200;
+    if (at < blinks + 1000) return false;
+    at -= blinks + 1000;
+  }
+  return false;
 }
 
 // ============================================================================
@@ -1206,7 +1986,10 @@ void logTelemetryRow(uint32_t nowMs) {
 // ============================================================================
 void setup() {
   Serial.begin(115200);
-  delay(400);
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  bool resuming = canResume();
+  if (!resuming) delay(400);
+  logQueue = xQueueCreate(LOG_QUEUE_ROWS, sizeof(LogRow));
 
   esp_task_wdt_config_t wdtConfig = {
     .timeout_ms = WDT_TIMEOUT_SEC * 1000,
@@ -1219,6 +2002,9 @@ void setup() {
   prefs.begin("rocket", false);
   lastValidLat = prefs.getDouble("lat", 0.0);
   lastValidLng = prefs.getDouble("lng", 0.0);
+  if (prefs.getBytesLength("report") == sizeof(lastReport)) {
+    prefs.getBytes("report", &lastReport, sizeof(lastReport));
+  }
 
   // Initialize I2C at 100kHz
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
@@ -1233,7 +2019,6 @@ void setup() {
   delay(50);
 
   Serial2.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
-  setGPSAirborneMode();
 
   if (bme.begin(BME280_ADDR, &Wire)) {
     bmeOk = true;
@@ -1244,7 +2029,7 @@ void setup() {
                     Adafruit_BME280::SAMPLING_X1,
                     Adafruit_BME280::FILTER_OFF,
                     Adafruit_BME280::STANDBY_MS_0_5);
-    groundPressureHpa = bme.readPressure() / 100.0f;
+    if (!resuming) groundPressureHpa = bme.readPressure() / 100.0f;
     Serial.println("[OK] BME280 Barometer initialized (RAW FILTER_OFF).");
   } else {
     Serial.println("[WARN] BME280 init failed at 0x76.");
@@ -1252,13 +2037,13 @@ void setup() {
 
   if (myMPU6500.init()) {
     imuOk = true;
-    Serial.println("[CAL] Keep rocket still for 1.5s...");
-    delay(1500);
-    myMPU6500.autoOffsets();
-    myMPU6500.setSampleRateDivider(5);
-    myMPU6500.setAccRange(MPU6500_ACC_RANGE_16G);
-    myMPU6500.setGyrRange(MPU6500_GYRO_RANGE_1000);
-    Serial.println("[OK] MPU-6500 16G IMU initialized (RAW NO-DEADBAND).");
+    if (resuming) {
+      configureImu();
+    } else {
+      Serial.println("[CAL] Stand the rocket up and keep it still...");
+      delay(1500);
+    }
+    Serial.println("[OK] MPU-6500 16G IMU initialized.");
   } else {
     Serial.println("[WARN] MPU-6500 init failed at 0x68.");
   }
@@ -1267,9 +2052,12 @@ void setup() {
   if (SD.begin(SD_CS_PIN, SPI, 4000000)) {
     sdOk = true;
     currentLogFile = getNextLogFilename();
+    logNumber = currentLogFile.substring(8, 10).toInt();
     File f = SD.open(currentLogFile, FILE_WRITE);
     if (f) {
-      f.println("t_ms,state,lat,lng,pos_x_m,pos_y_m,alt_m,vz_ms,total_g,lin_ax,lin_ay,pitch_deg,roll_deg,yaw_deg,temp_c,humidity_pct");
+      f.println("t_ms,state,lat,lng,pos_x_m,pos_y_m,alt_m,vz_ms,total_g,lin_ax,lin_ay,pitch_deg,roll_deg,yaw_deg,temp_c,humidity_pct,"
+                "agl_m,vz_filt_ms,pred_apogee_m,ax,ay,az,gx_dps,gy_dps,gz_dps,tilt_deg,press_hpa,"
+                "sats,gps_alt_m,gps_speed_ms,hdop,burnout,ejected,flags");
       f.flush();
       f.close();
       Serial.println("[OK] Logging raw telemetry to: " + currentLogFile);
@@ -1281,6 +2069,24 @@ void setup() {
     Serial.println("[WARN] MicroSD card not detected on CS GPIO 5.");
   }
 
+  if (resuming) {
+    restoreFlight();
+    Serial.println("[RESUME] Reset in flight, carrying on");
+  } else {
+    zeroSensors();
+  }
+
+  // Sensors first, so a mid-air restart is recording again before Wi-Fi comes up
+  if (logQueue) {
+    xTaskCreatePinnedToCore(loggerTask, "logger", 8192, NULL, 2, NULL, 1);
+  } else {
+    sdError = true;
+    Serial.println("[ERR] Not enough memory for the log queue.");
+  }
+  xTaskCreatePinnedToCore(sensorTask, "sensors", 8192, NULL, 3, NULL, 1);
+  setGPSAirborneMode();
+  setGPSFastRate();
+
   const char* headerKeys[] = {"X-Zero-Token"};
   server.collectHeaders(headerKeys, 1);
 
@@ -1289,9 +2095,10 @@ void setup() {
   server.on("/data", handleData);
   server.on("/zero", HTTP_POST, handleZero);
   server.on("/download", handleDownload);
+  server.on("/report", handleReport);
+  server.on("/trace", handleTrace);
   server.begin();
 
-  lastSensorUs = micros();
   lastSerialMs = millis();
   Serial.println("[ONLINE] Mission Control ready at http://192.168.4.1");
 }
@@ -1300,33 +2107,17 @@ void loop() {
   esp_task_wdt_reset();
   server.handleClient();
 
-  while (Serial2.available() > 0) {
-    gps.encode(Serial2.read());
-  }
-
-  uint32_t nowUs = micros();
-  uint32_t elapsedUs = microsDelta(nowUs, lastSensorUs);
-
-  if (elapsedUs >= SENSOR_INTERVAL_US) {
-    float dt = elapsedUs / 1e6f;
-    if (dt > 0.5f) dt = 0.05f;
-    lastSensorUs = nowUs;
-
-    readSensors(dt);
-    updateLaunchDetection();
-    updateDeadReckoning(dt);
-    updateGPSFusion();
-    updateFlightState();
-    logTelemetryRow(millis());
-  }
+  Telemetry t = latestTelemetry();
+  digitalWrite(STATUS_LED_PIN, statusLight(t));
 
   uint32_t nowMs = millis();
   if (nowMs - lastSerialMs >= SERIAL_INTERVAL_MS) {
     lastSerialMs = nowMs;
     const char* stateNames[] = {"STANDBY", "FLIGHT", "APOGEE", "LANDED"};
     Serial.printf("[%s] Pos: %.1f,%.1f,%.1fm | LinA: %.2f,%.2f | P/R/Y: %.1f/%.1f/%.1f | GPS: %d sats%s\n",
-                  stateNames[flightState], posX, posY, posZ, rawLinAx, rawLinAy,
-                  pitch, roll, yaw, currentSats,
+                  stateNames[t.state], t.posX, t.posY, t.agl, t.linAx, t.linAy,
+                  t.pitch, t.roll, t.yaw, t.sats,
                   sdError ? " [SD_ERR]" : "");
   }
+  delay(2);
 }
