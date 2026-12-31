@@ -28,7 +28,7 @@ constexpr uint8_t BME280_ADDR    = 0x76;
 constexpr uint8_t MPU6500_ADDR   = 0x68;
 
 // Timing & Watchdog Constants
-constexpr uint32_t WDT_TIMEOUT_SEC       = 10;
+constexpr uint32_t WDT_TIMEOUT_SEC       = 15;      // Must exceed the ~10s a stalled Wi-Fi write can block
 constexpr uint32_t SENSOR_INTERVAL_US    = 50000;   // 20 Hz loop
 constexpr uint32_t SERIAL_INTERVAL_MS    = 250;     // 4 Hz Serial Monitor
 constexpr uint32_t LOG_FLUSH_INTERVAL_MS = 1000;    // 1 Hz SD card flush
@@ -45,11 +45,12 @@ constexpr float COMP_FILTER_ACCEL_WEIGHT = 0.04f;
 constexpr float GPS_FUSION_ALPHA         = 0.50f;   // 50/50 raw blend so both GPS & IMU drift show
 constexpr float LAUNCH_ACCEL_THRESH_MS2  = 7.5f;
 constexpr float LAUNCH_ALT_BACKUP_M      = 4.0f;
+constexpr float LAUNCH_VZ_BACKUP_MS      = 8.0f;    // Rejects pad pressure drift and carrying the rocket uphill
 constexpr uint8_t LAUNCH_CONFIRM_SAMPLES = 4;
 constexpr float APOGEE_MIN_ALT_M         = 5.0f;
 constexpr float APOGEE_DESCENT_VZ_MS     = -1.5f;
 constexpr float LANDED_G_TOLERANCE       = 0.15f;
-constexpr float LANDED_VZ_TOLERANCE_MS   = 0.5f;
+constexpr float LANDED_ALT_TOLERANCE_M   = 1.0f;    // Altitude band; raw 20 Hz vz is too noisy to test
 constexpr float METERS_PER_DEG_LAT       = 111320.0f;
 
 // ============================================================================
@@ -85,6 +86,7 @@ uint32_t lastZeroMs      = 0;
 uint32_t launchMs        = 0;
 uint32_t touchdownMs     = 0;
 uint32_t stillStartMs    = 0;
+float    stillRefAlt     = 0.0f;
 uint8_t  launchSampleCnt = 0;
 
 // Barometric & Environmental State
@@ -141,7 +143,7 @@ void setGPSAirborneMode() {
     0x05, 0x00, 0xFA, 0x00, 0xFA, 0x00, 0x64, 0x00,
     0x2C, 0x01, 0x00, 0x3C, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x18, 0x20
+    0x54, 0x2C
   };
   Serial2.write(ubxNav5, sizeof(ubxNav5));
   delay(100);
@@ -506,7 +508,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
   <script>
     const API_TOKEN = "MsnCtrl99";
-    let telem = { alt:0, vz:0, g:1.0, ax:0, ay:0, pitch:0, roll:0, yaw:0, px:0, py:0, lat:0, lng:0, sats:0, fix:false, state:0, met:0, maxAlt:0, maxVz:0, maxG:1.0, temp:0, hum:0, press:1013, sdErr:false };
+    let telem = { alt:0, vz:0, g:1.0, ax:0, ay:0, pitch:0, roll:0, yaw:0, px:0, py:0, lat:0, lng:0, sats:0, fix:false, state:0, met:0, maxAlt:0, maxVz:0, maxG:1.0, temp:0, hum:0, press:1013, sdErr:false, sdOk:true, bmeOk:true, imuOk:true, log:0 };
     let pathHistory = [{x:0, y:0, z:0}];
 
     function zeroSensors() {
@@ -528,7 +530,9 @@ const char index_html[] PROGMEM = R"rawliteral(
     }
 
     function downloadCSV() {
-      fetch('/download', {
+      const n = prompt('Flight log number (1-99). This session is recording to log ' + telem.log + '.', telem.log);
+      if (n === null) return;
+      fetch('/download?n=' + encodeURIComponent(n), {
         headers: { 'X-Zero-Token': API_TOKEN }
       }).then(async r => {
         if (!r.ok) {
@@ -539,7 +543,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'flight_telemetry.csv';
+        a.download = 'flight_' + n.padStart(2, '0') + '.csv';
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -549,7 +553,11 @@ const char index_html[] PROGMEM = R"rawliteral(
 
     function updateHealthBanner() {
       const msgEl = document.getElementById('sys-msg');
-      if (telem.sdErr) {
+      const missing = [['SD', telem.sdOk], ['BARO', telem.bmeOk], ['IMU', telem.imuOk]].filter(s => !s[1]).map(s => s[0]);
+      if (missing.length) {
+        msgEl.style.color = '#ef4444';
+        msgEl.innerText = 'NOT FOUND: ' + missing.join(', ');
+      } else if (telem.sdErr) {
         msgEl.style.color = '#ef4444';
         msgEl.innerText = 'SD WRITE FAULT';
       } else {
@@ -920,7 +928,18 @@ void handleDownload() {
     server.send(403, "text/plain", "FORBIDDEN");
     return;
   }
-  if (!sdOk || !SD.exists(currentLogFile)) {
+  if (flightState == STATE_FLIGHT || flightState == STATE_APOGEE) {
+    server.send(409, "text/plain", "LOCKED IN FLIGHT");
+    return;
+  }
+  // Optional ?n=1..99 selects an earlier flight; default is the current log
+  String logFile = currentLogFile;
+  if (server.hasArg("n")) {
+    char fname[24];
+    snprintf(fname, sizeof(fname), "/flight_%02d.csv", (int)server.arg("n").toInt());
+    logFile = fname;
+  }
+  if (!sdOk || !SD.exists(logFile)) {
     server.send(404, "text/plain", "No flight log found on SD card.");
     return;
   }
@@ -936,8 +955,21 @@ void handleDownload() {
     }
     logLen = 0;
   }
-  File f = SD.open(currentLogFile, FILE_READ);
-  server.streamFile(f, "text/csv");
+  File f = SD.open(logFile, FILE_READ);
+  if (!f) {
+    server.send(500, "text/plain", "Could not open flight log.");
+    return;
+  }
+  // Send in chunks so a long download keeps feeding the watchdog
+  server.setContentLength(f.size());
+  server.send(200, "text/csv", "");
+  static uint8_t chunk[1024];
+  size_t n;
+  while ((n = f.read(chunk, sizeof(chunk))) > 0) {
+    if (server.client().write(chunk, n) != n) break;
+    esp_task_wdt_reset();
+    delay(1);
+  }
   f.close();
 }
 
@@ -958,12 +990,15 @@ void handleData() {
   snprintf(buf, sizeof(buf),
     "{\"alt\":%.1f,\"vz\":%.1f,\"g\":%.2f,\"ax\":%.1f,\"ay\":%.1f,\"pitch\":%.1f,\"roll\":%.1f,\"yaw\":%.1f,"
     "\"px\":%.1f,\"py\":%.1f,\"lat\":%.6f,\"lng\":%.6f,\"sats\":%d,\"fix\":%s,"
-    "\"state\":%u,\"met\":%lu,\"maxAlt\":%.1f,\"maxVz\":%.1f,\"maxG\":%.2f,\"temp\":%.1f,\"hum\":%.0f,\"press\":%.1f,\"sdErr\":%s}",
+    "\"state\":%u,\"met\":%lu,\"maxAlt\":%.1f,\"maxVz\":%.1f,\"maxG\":%.2f,\"temp\":%.1f,\"hum\":%.0f,\"press\":%.1f,\"sdErr\":%s,"
+    "\"sdOk\":%s,\"bmeOk\":%s,\"imuOk\":%s,\"log\":%d}",
     posZ, velZ, totalG, bodyAx, bodyAy, pitch, roll, yaw,
     posX, posY, lastValidLat, lastValidLng, currentSats,
     gpsFix ? "true" : "false",
     (unsigned)flightState, (unsigned long)met, maxAltitude, maxVelocityZ, maxGForce,
-    tempC, humidityPct, currentPressureHpa, sdError ? "true" : "false");
+    tempC, humidityPct, currentPressureHpa, sdError ? "true" : "false",
+    sdOk ? "true" : "false", bmeOk ? "true" : "false", imuOk ? "true" : "false",
+    (int)currentLogFile.substring(8, 10).toInt());
   server.send(200, "application/json", buf);
 }
 
@@ -1015,7 +1050,7 @@ void updateLaunchDetection() {
   if (flightState != STATE_STANDBY) return;
 
   bool verticalSpike = imuOk && (netVerticalAccel > LAUNCH_ACCEL_THRESH_MS2);
-  bool baroClimb     = bmeOk && (posZ > LAUNCH_ALT_BACKUP_M);
+  bool baroClimb     = bmeOk && (posZ > LAUNCH_ALT_BACKUP_M) && (velZ > LAUNCH_VZ_BACKUP_MS);
 
   if (verticalSpike || baroClimb) {
     launchSampleCnt++;
@@ -1100,10 +1135,13 @@ void updateFlightState() {
     if (posZ > maxAltitude) maxAltitude = posZ;
 
     bool isStillG  = !imuOk || (fabsf(totalG - 1.0f) < LANDED_G_TOLERANCE);
-    bool isStillVz = !bmeOk || (fabsf(velZ) < LANDED_VZ_TOLERANCE_MS);
+    bool isStillAlt = !bmeOk || stillStartMs == 0 || (fabsf(posZ - stillRefAlt) < LANDED_ALT_TOLERANCE_M);
 
-    if (isStillG && isStillVz) {
-      if (stillStartMs == 0) stillStartMs = millis();
+    if (isStillG && isStillAlt) {
+      if (stillStartMs == 0) {
+        stillStartMs = millis();
+        stillRefAlt = posZ;
+      }
       if (millis() - stillStartMs > LANDING_STILL_MS) {
         flightState = STATE_LANDED;
         touchdownMs = millis();
@@ -1128,7 +1166,7 @@ void logTelemetryRow(uint32_t nowMs) {
   size_t rem = LOG_BUF_SIZE - logLen;
   if (rem > 1) {
     int n = snprintf(logBuf + logLen, rem,
-                     "%lu,%u,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.0f\n",
+                     "%lu,%u,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.0f\n",
                      (unsigned long)nowMs, (unsigned)flightState, latStr, lngStr,
                      posX, posY, posZ, velZ, totalG,
                      rawLinAx, rawLinAy, pitch, roll, yaw, tempC, humidityPct);
