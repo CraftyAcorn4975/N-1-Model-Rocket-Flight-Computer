@@ -6,9 +6,9 @@ ESP32 flight computer for a model rocket. Uses only the parts in `flight_compute
 ## Before a flight
 
 1. Set `LAUNCH_ROD_M` near the top of the code to your launch rod length.
-2. Power on with the rocket upright and still. The motion sensor can be mounted in any direction that is square to the rocket.
-3. If you powered on with the rocket lying down, stand it up, press **ZERO** and keep it still for 2 seconds.
-4. Check that the preflight panel shows **GO**.
+2. Mount the MPU-6500 flat across the tube with its chip facing the nose, as in `enclosure/`. For any other mounting, change `MOUNT_UP_AXIS` and `MOUNT_UP_NEGATIVE`.
+3. Power on with the rocket still. Once it is upright on the pad, press **ZERO** and keep it still for 2 seconds.
+4. Check that the preflight panel shows **GO**. If it says **STAND UP** while the rocket is upright, the motion sensor is mounted the wrong way round.
 
 ## Status light (blue LED on the ESP32)
 
