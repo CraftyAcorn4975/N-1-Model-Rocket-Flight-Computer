@@ -1,0 +1,43 @@
+================================================================================
+ESP32 MODEL ROCKET FLIGHT COMPUTER - PARTS LIST (BOM)
+================================================================================
+
+CORE MICROCONTROLLER & SENSORS
+--------------------------------------------------------------------------------
+1. ESP32 Development Board (30-pin or 38-pin DevKit V1)
+   - Role: Main flight computer, Wi-Fi AP (Mission Control UI), sensor fusion
+   - Operating Voltage: 3.3V logic (powered via USB or VIN 5V)
+
+2. BME280 Barometric Pressure, Temperature & Humidity Sensor Breakout (3.3V)
+   - Role: Barometric altitude (Z), vertical velocity (Vz), bay temp & humidity
+   - Interface: I2C (Address: 0x76 or 0x77)
+   - Pins: VCC -> 3.3V | GND -> GND | SDA -> GPIO 21 | SCL -> GPIO 22
+
+3. MPU-6500 6-Axis IMU Breakout (3-Axis Accelerometer + 3-Axis Gyroscope)
+   - Role: Pitch/Roll/Yaw attitude, G-load (+/-16G), launch detection, dead reckoning
+   - Interface: I2C (Address: 0x68)
+   - Pins: VCC -> 3.3V | GND -> GND | SDA -> GPIO 21 | SCL -> GPIO 22
+
+4. NEO-6M GPS Module (with ceramic patch antenna)
+   - Role: GNSS position (Lat/Lng), satellite count, airborne <4g dynamic model
+   - Interface: UART / Hardware Serial2 (9600 baud)
+   - Pins: VCC -> VIN (5V) or 3.3V | GND -> GND | TX -> GPIO 16 | RX -> GPIO 17
+
+5. MicroSD Card Breakout Module (3.3V logic)
+   - Role: High-rate CSV flight telemetry logging (/flight_01.csv - /flight_99.csv)
+   - Interface: VSPI (4 MHz clock)
+   - Pins: 3V -> 3.3V | GND -> GND | CS -> GPIO 5 | MOSI -> GPIO 23 | CLK -> GPIO 18 | MISO -> GPIO 19
+
+6. MicroSD Card (FAT32 formatted, 4GB - 32GB recommended)
+   - Note: Must be formatted as FAT16 or FAT32 (exFAT is not supported by ESP32 SD.h)
+
+
+PROTOTYPING & POWER
+--------------------------------------------------------------------------------
+7. Breadboard (Half-size or Full-size) for ground testing & prototyping
+8. Jumper Wires (Male-to-Male / Male-to-Female, keep 3.3V & GND runs short)
+9. 5V Portable Power Bank or Regulated 5V Battery Pack (with USB cable or VIN leads)
+10. (Optional) 10 uF - 100 uF Electrolytic Capacitor across 3.3V and GND on SD module
+    - Helps prevent 3.3V brownouts during SD card flash write spikes
+
+================================================================================
