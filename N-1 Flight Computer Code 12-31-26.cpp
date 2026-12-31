@@ -200,8 +200,9 @@ volatile uint32_t droppedRows = 0;
 
 struct ResumePoint {
   uint32_t magic, metMs;
-  uint8_t state;
-  bool hasOrigin;
+  uint8_t state, upAxis;
+  bool hasOrigin, upNegative, calOk;
+  float accOffset[3], gyrOffset[3];
   float groundPressureHpa, padAlt, kfV, padTempC, padDensity;
   double originLat, originLng;
   FlightReport rpt;
@@ -1600,7 +1601,7 @@ void updateFlightState() {
 
   if (flightState == STATE_FLIGHT) {
     if (totalG > rpt.maxG)           rpt.maxG = totalG;
-    if (fabsf(gyroZ) > rpt.maxSpinDps) rpt.maxSpinDps = fabsf(gyroZ);
+    if (rpt.ejectMs == 0 && fabsf(gyroZ) > rpt.maxSpinDps) rpt.maxSpinDps = fabsf(gyroZ);
     if (kfV > rpt.maxVz) {
       rpt.maxVz   = kfV;
       rpt.maxMach = kfV / (331.3f * sqrtf(1.0f + padTempC / 273.15f));
@@ -1704,6 +1705,12 @@ void saveResumePoint() {
   resume.originLat = originLat;
   resume.originLng = originLng;
   resume.hasOrigin = hasOrigin;
+  resume.upAxis = upAxis;
+  resume.upNegative = upNegative;
+  resume.calOk = calOk;
+  xyzFloat a = myMPU6500.getAccOffsets(), g = myMPU6500.getGyrOffsets();
+  resume.accOffset[0] = a.x; resume.accOffset[1] = a.y; resume.accOffset[2] = a.z;
+  resume.gyrOffset[0] = g.x; resume.gyrOffset[1] = g.y; resume.gyrOffset[2] = g.z;
   resume.rpt = rpt;
   resume.magic = RESUME_MAGIC;
 }
@@ -1725,6 +1732,11 @@ void restoreFlight() {
   originLat = resume.originLat;
   originLng = resume.originLng;
   hasOrigin = resume.hasOrigin;
+  upAxis = resume.upAxis;
+  upNegative = resume.upNegative;
+  calOk = resume.calOk;
+  myMPU6500.setAccOffsets(xyzFloat(resume.accOffset[0], resume.accOffset[1], resume.accOffset[2]));
+  myMPU6500.setGyrOffsets(xyzFloat(resume.gyrOffset[0], resume.gyrOffset[1], resume.gyrOffset[2]));
   rpt = resume.rpt;
   rpt.resets++;
   if (bmeOk) {
