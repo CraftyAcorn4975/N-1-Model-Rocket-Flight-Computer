@@ -9,7 +9,6 @@
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BME280.h>
 #include <TinyGPSPlus.h>
-#include <MPU6500_WE.h>
 #include <cmath>
 
 // ============================================================================
@@ -42,7 +41,8 @@ constexpr uint32_t LANDING_STILL_MS      = 3000;
 
 // Raw Sensor Constants (No Smoothing / No Deadbands)
 constexpr float GRAVITY_MS2              = 9.81f;
-constexpr float RAW_PER_G                = 16384.0f; // MPU-6500 counts per g in its 2 g range
+constexpr float IMU_COUNTS_PER_G         = 2048.0f;  // MPU-6500 in its 16 g range
+constexpr float IMU_COUNTS_PER_DPS       = 16.4f;    // and its 2000 deg/s range
 constexpr float GPS_FUSION_ALPHA         = 0.50f;   // 50/50 raw blend so both GPS & IMU drift show
 constexpr float LAUNCH_ACCEL_THRESH_MS2  = 7.5f;
 constexpr float LAUNCH_ALT_BACKUP_M      = 4.0f;
@@ -90,7 +90,6 @@ WebServer server(80);
 Preferences prefs;
 uint8_t imuAddr = 0x68;   // Updated by the startup scan
 uint8_t bmeAddr = 0x76;
-MPU6500_WE myMPU6500 = MPU6500_WE(&Wire, imuAddr);
 Adafruit_BME280 bme;
 TinyGPSPlus gps;
 
@@ -136,9 +135,13 @@ float netVerticalAccel = 0.0f;
 float totalG = 1.0f;
 float pitch = 0.0f, roll = 0.0f, yaw = 0.0f;
 
+struct Vec3 { float x, y, z; };
+Vec3 accOffset = {0, 0, 0}, gyrOffset = {0, 0, 0};   // g and deg/s, subtracted from every reading
+
 // Calibration & connection health
 bool calOk         = false;
 bool imuCalibrated = false;
+bool imuReadOk     = true;    // The last reading arrived
 bool baroZeroed    = false;
 volatile uint16_t imuDrops = 0, baroDrops = 0, sdDrops = 0;   // Times a working part stopped answering; ZERO clears them
 volatile bool zeroRequested = false;
@@ -211,7 +214,7 @@ struct ResumePoint {
   uint32_t magic, metMs;
   uint8_t state;
   bool hasOrigin, calOk;
-  float accOffset[3], gyrOffset[3];
+  Vec3 accOffset, gyrOffset;
   float groundPressureHpa, padAlt, kfV, padTempC, padDensity;
   double originLat, originLng;
   FlightReport rpt;
@@ -1302,46 +1305,138 @@ void handleTrace() {
 // ============================================================================
 
 // Rotates a sensor reading so +Z points at the nose
-xyzFloat applyMount(const xyzFloat& v) {
+Vec3 applyMount(const Vec3& v) {
   switch (MOUNT_UP_AXIS * 2 + (MOUNT_UP_NEGATIVE ? 1 : 0)) {
-    case 0:  return xyzFloat(v.y, v.z, v.x);    // +X up
-    case 1:  return xyzFloat(v.z, v.y, -v.x);   // -X up
-    case 2:  return xyzFloat(v.z, v.x, v.y);    // +Y up
-    case 3:  return xyzFloat(v.x, v.z, -v.y);   // -Y up
-    case 5:  return xyzFloat(v.x, -v.y, -v.z);  // -Z up
+    case 0:  return {v.y, v.z, v.x};    // +X up
+    case 1:  return {v.z, v.y, -v.x};   // -X up
+    case 2:  return {v.z, v.x, v.y};    // +Y up
+    case 3:  return {v.x, v.z, -v.y};   // -Y up
+    case 5:  return {v.x, -v.y, -v.z};  // -Z up
     default: return v;                          // +Z up
   }
 }
 
-// autoOffsets() leaves the 5 Hz filter on, which hides the ignition and ejection spikes
-void configureImu() {
-  myMPU6500.setSampleRateDivider(0);
-  myMPU6500.setAccRange(MPU6500_ACC_RANGE_16G);
-  myMPU6500.setGyrRange(MPU6500_GYRO_RANGE_2000);
-  myMPU6500.setAccDLPF(MPU6500_DLPF_3);         // ~41 Hz, matched to the 100 Hz loop
-  myMPU6500.setGyrDLPF(MPU6500_DLPF_3);
+// ============================================================================
+// I2C AND THE MPU-6500
+// ============================================================================
+
+uint8_t i2cError = 0;   // Last Wire error: 2 = no answer, 5 = timeout, 9 = answered but sent no data
+
+// On the real board the first transfer after a pause on the bus usually fails, even a 10 ms one.
+// So every read here is retried, and slower library reads are made straight after one of these.
+bool readRegs(uint8_t addr, uint8_t reg, uint8_t* buf, uint8_t n) {
+  for (uint8_t tries = 0; tries < 3; tries++) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    i2cError = Wire.endTransmission();
+    if (i2cError != 0) continue;
+    if (Wire.requestFrom(addr, n) == n) {
+      for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
+      return true;
+    }
+    i2cError = 9;
+  }
+  return false;
 }
 
-bool imuHealthy();
+int readReg(uint8_t addr, uint8_t reg) {
+  uint8_t v;
+  return readRegs(addr, reg, &v, 1) ? v : -1;
+}
 
-// Rocket must be still, and either upright or lying squarely on its side. Takes about 1.5 s.
+bool regIs(uint8_t addr, uint8_t reg, uint8_t want) {
+  for (uint8_t tries = 0; tries < 3; tries++) {
+    if (readReg(addr, reg) == want) return true;
+  }
+  return false;
+}
+
+// These registers go back to their defaults if the chip loses power even for an instant,
+// so the right value proves the chip is connected and still set up.
+bool imuHealthy()  { return regIs(imuAddr, 0x1C, 0x18); }   // 16 g range
+bool baroHealthy() { return regIs(bmeAddr, 0xF4, 0x57); }   // x2 temp, x16 pressure, running
+
+// Sets the chip up without resetting it, and reads every setting back
+bool configureImu() {
+  const uint8_t settings[][2] = {
+    {0x6B, 0x01},   // Awake, best clock
+    {0x6C, 0x00},   // All axes on
+    {0x6A, 0x00},   // FIFO and I2C master off
+    {0x19, 0x00},   // No sample divider
+    {0x1A, 0x03},   // Gyro filter ~41 Hz, matched to the 100 Hz loop
+    {0x1B, 0x18},   // 2000 deg/s
+    {0x1D, 0x03},   // Accelerometer filter ~41 Hz
+    {0x1C, 0x18},   // 16 g
+  };
+  for (auto& s : settings) {
+    bool ok = false;
+    uint8_t writeError = 0;
+    for (uint8_t tries = 0; tries < 5 && !ok; tries++) {
+      Wire.beginTransmission(imuAddr);
+      Wire.write(s[0]);
+      Wire.write(s[1]);
+      writeError = Wire.endTransmission();
+      ok = regIs(imuAddr, s[0], s[1]);
+    }
+    if (!ok) {
+      int got = readReg(imuAddr, s[0]);
+      Serial.printf("[FAIL] MPU-6500: setting 0x%02X should be 0x%02X, reads 0x%02X (write error %u, read error %u), chip ID reads 0x%02X\n",
+                    s[0], s[1], got & 0xFF, writeError, i2cError, readReg(imuAddr, 0x75) & 0xFF);
+      return false;
+    }
+  }
+  return true;
+}
+
+// Acceleration in g and rotation in deg/s, before offsets
+bool readImu(Vec3& acc, Vec3& gyr) {
+  uint8_t b[14];
+  if (!regIs(imuAddr, 0x75, 0x70) || !readRegs(imuAddr, 0x3B, b, sizeof(b))) return false;
+  auto counts = [&b](uint8_t i) { return (float)(int16_t)(b[i] << 8 | b[i + 1]); };
+  acc = {counts(0) / IMU_COUNTS_PER_G, counts(2) / IMU_COUNTS_PER_G, counts(4) / IMU_COUNTS_PER_G};
+  gyr = {counts(8) / IMU_COUNTS_PER_DPS, counts(10) / IMU_COUNTS_PER_DPS, counts(12) / IMU_COUNTS_PER_DPS};
+  return true;
+}
+
+// Pressure in hPa, or 0 if there is no believable reading (the BME280 covers 300 to 1100)
+float readBaroHpa() {
+  for (uint8_t tries = 0; tries < 3; tries++) {
+    baroHealthy();                   // Wakes the bus, see readRegs()
+    float hpa = bme.readPressure() / 100.0f;
+    if (hpa > 300.0f && hpa < 1100.0f) return hpa;
+  }
+  return 0.0f;
+}
+
 void calibrateImu() {
-  myMPU6500.autoOffsets();
-  // autoOffsets() assumes +Z is up; undo that and take 1 g off whichever axis really carries gravity
-  xyzFloat a = myMPU6500.getAccOffsets();
-  float v[3] = {a.x, a.y, a.z + RAW_PER_G};
+  constexpr uint16_t SAMPLES = 400;
+  float v[3] = {0, 0, 0}, w[3] = {0, 0, 0};
+  uint16_t good = 0;
+  for (uint16_t i = 0; i < SAMPLES; i++) {
+    Vec3 a, g;
+    if (readImu(a, g)) {
+      v[0] += a.x; v[1] += a.y; v[2] += a.z;
+      w[0] += g.x; w[1] += g.y; w[2] += g.z;
+      good++;
+    }
+    delay(2);
+  }
+  for (uint8_t i = 0; i < 3; i++) {
+    v[i] /= max(good, (uint16_t)1);
+    w[i] /= max(good, (uint16_t)1);
+  }
+  // Take 1 g off whichever axis carries gravity
   uint8_t gAxis = 0;
   for (uint8_t i = 1; i < 3; i++) {
     if (fabsf(v[i]) > fabsf(v[gAxis])) gAxis = i;
   }
-  v[gAxis] -= v[gAxis] < 0.0f ? -RAW_PER_G : RAW_PER_G;
-  myMPU6500.setAccOffsets(xyzFloat(v[0], v[1], v[2]));
+  v[gAxis] -= v[gAxis] < 0.0f ? -1.0f : 1.0f;
+  accOffset = {v[0], v[1], v[2]};
+  gyrOffset = {w[0], w[1], w[2]};
 
-  xyzFloat g = myMPU6500.getGyrOffsets();
-  float maxOffsetG  = fmaxf(fabsf(v[0]), fmaxf(fabsf(v[1]), fabsf(v[2]))) / RAW_PER_G;
-  float maxGyroBias = fmaxf(fabsf(g.x), fmaxf(fabsf(g.y), fabsf(g.z))) / 131.0f;
-  configureImu();
-  calOk = maxOffsetG < CAL_MAX_OFFSET_G && maxGyroBias < CAL_MAX_GYRO_DPS && imuHealthy();
+  float maxOffsetG  = fmaxf(fabsf(v[0]), fmaxf(fabsf(v[1]), fabsf(v[2])));
+  float maxGyroBias = fmaxf(fabsf(w[0]), fmaxf(fabsf(w[1]), fabsf(w[2])));
+  calOk = good > SAMPLES * 3 / 4 && maxOffsetG < CAL_MAX_OFFSET_G && maxGyroBias < CAL_MAX_GYRO_DPS && imuHealthy();
   imuCalibrated = calOk;
 }
 
@@ -1353,15 +1448,6 @@ void zeroSensors();
 // FINDING THE SENSORS
 // Used by setup() first, then only by sensorTask.
 // ============================================================================
-
-// Reads one register, or -1 if the chip does not answer. The sensor libraries hide such errors.
-int readReg(uint8_t addr, uint8_t reg) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  if (Wire.endTransmission() != 0) return -1;
-  if (Wire.requestFrom(addr, (uint8_t)1) != 1) return -1;
-  return Wire.read();
-}
 
 // A powered sensor board holds this wire HIGH against the ESP32's weak pull-down
 bool wireIsHigh(uint8_t pin) {
@@ -1417,51 +1503,35 @@ void printScan() {
   else                                      Serial.println(line);
 }
 
-// These registers go back to their defaults if the chip loses power even for an instant,
-// so the right value proves the chip is connected and still set up.
-bool imuHealthy()  { return readReg(imuAddr, 0x1C) == 0x18; }   // 16 g range
-bool baroHealthy() { return readReg(bmeAddr, 0xF4) == 0x57; }   // x2 temp, x16 pressure, running
+// Looks for a chip at two addresses. Returns the ID it gives, or -1 if neither answers.
+int findChip(uint8_t addrA, uint8_t addrB, uint8_t idReg, uint8_t want, uint8_t& found) {
+  for (uint8_t addr : {addrA, addrB}) {
+    int id = regIs(addr, idReg, want) ? want : readReg(addr, idReg);
+    if (id < 0) continue;
+    found = addr;
+    return id;
+  }
+  return -1;
+}
 
 bool startImu() {
-  xyzFloat accOffset = myMPU6500.getAccOffsets(), gyrOffset = myMPU6500.getGyrOffsets();
-  int id = -1;
-  for (uint8_t addr : {0x68, 0x69}) {
-    id = readReg(addr, 0x75);
-    if (id < 0) continue;
-    if (addr != imuAddr) new (&myMPU6500) MPU6500_WE(&Wire, addr);   // The library fixes the address when created
-    imuAddr = addr;
-    break;
-  }
+  int id = findChip(0x68, 0x69, 0x75, 0x70, imuAddr);
   if (id < 0) {
-    Serial.println("[FAIL] MPU-6500: no answer at 0x68 or 0x69");
+    Serial.printf("[FAIL] MPU-6500: no answer at 0x68 or 0x69 (I2C error %u)\n", i2cError);
     return false;
   }
   if (id != 0x70) {
     Serial.printf("[FAIL] MPU-6500: 0x%02X answers with chip ID 0x%02X instead of 0x70\n", imuAddr, id);
     return false;
   }
-  bool started = myMPU6500.init();
-  if (imuCalibrated) {               // Same chip back after a dropout: init() cleared its calibration
-    myMPU6500.setAccOffsets(accOffset);
-    myMPU6500.setGyrOffsets(gyrOffset);
-  }
-  configureImu();
-  if (!started || !imuHealthy()) {
-    Serial.printf("[FAIL] MPU-6500: found at 0x%02X but dropped out during setup\n", imuAddr);
-    return false;
-  }
+  if (!configureImu()) return false;
+  delay(50);                         // Let the filters fill at the new settings
   Serial.printf("[OK] MPU-6500 motion sensor at 0x%02X\n", imuAddr);
   return true;
 }
 
 bool startBaro() {
-  int id = -1;
-  for (uint8_t addr : {0x76, 0x77}) {
-    id = readReg(addr, 0xD0);
-    if (id < 0) continue;
-    bmeAddr = addr;
-    break;
-  }
+  int id = findChip(0x76, 0x77, 0xD0, 0x60, bmeAddr);
   if (id < 0) {
     Serial.println("[FAIL] BME280: no answer at 0x76 or 0x77");
     return false;
@@ -1472,6 +1542,7 @@ bool startBaro() {
     return false;
   }
   bool started = bme.begin(bmeAddr, &Wire);
+  baroHealthy();                     // begin() ends with a pause, see readRegs()
   // FILTER_OFF gives raw unfiltered barometric altitude for drift analysis
   bme.setSampling(Adafruit_BME280::MODE_NORMAL,
                   Adafruit_BME280::SAMPLING_X2,
@@ -1480,7 +1551,8 @@ bool startBaro() {
                   Adafruit_BME280::FILTER_OFF,
                   Adafruit_BME280::STANDBY_MS_0_5);
   if (!started || !baroHealthy()) {
-    Serial.printf("[FAIL] BME280: found at 0x%02X but dropped out during setup\n", bmeAddr);
+    Serial.printf("[FAIL] BME280: found at 0x%02X but setup failed (library %s, setting 0xF4 reads 0x%02X, I2C error %u)\n",
+                  bmeAddr, started ? "OK" : "failed", readReg(bmeAddr, 0xF4) & 0xFF, i2cError);
     return false;
   }
   delay(60);                         // One full reading at the new settings
@@ -1502,8 +1574,8 @@ void checkSensors() {
   bool onPad = flightState == STATE_STANDBY;
   // In flight, a single failed check is not worth losing the attitude for
   uint8_t limit = onPad ? 1 : 2;
-  imuMisses  = !imuOk || imuHealthy()  || imuHealthy()  ? 0 : imuMisses + 1;
-  baroMisses = !bmeOk || baroHealthy() || baroHealthy() ? 0 : baroMisses + 1;
+  imuMisses  = !imuOk || imuHealthy()  ? 0 : imuMisses + 1;
+  baroMisses = !bmeOk || baroHealthy() ? 0 : baroMisses + 1;
   if (imuMisses >= limit) {
     imuMisses = 0;
     imuOk = false;
@@ -1520,6 +1592,7 @@ void checkSensors() {
     Serial.printf("[LOST] BME280 dropped out at %.1f s (%u times). Check its wires.\n", millis() / 1000.0f, (unsigned)baroDrops);
   }
   if (imuOk && bmeOk) return;
+  if (onPad && launchSampleCnt > 0) return;   // May be the start of a launch; decide on the next check
 
   if (lastTryMs != 0 && millis() - lastTryMs < (onPad ? SENSOR_RETRY_MS : 1000)) return;
   bool hadImu = imuOk;
@@ -1553,9 +1626,9 @@ void readSensors(float dt) {
   float hpa = 0.0f;
   if (bmeOk && ++baroTick >= BARO_EVERY_N) {
     baroTick = 0;
-    hpa = bme.readPressure() / 100.0f;
+    hpa = readBaroHpa();
   }
-  if (hpa > 300.0f && hpa < 1100.0f) {   // The BME280's range; also skips failed readings
+  if (hpa > 0.0f) {
     prevPosZ = posZ;
     currentPressureHpa = hpa;
     posZ = 44330.0f * (1.0f - powf(currentPressureHpa / groundPressureHpa, 0.1903f));
@@ -1566,9 +1639,11 @@ void readSensors(float dt) {
     baroNew = true;
   }
 
-  if (imuOk) {
-    xyzFloat accel = applyMount(myMPU6500.getGValues());
-    xyzFloat gyr   = applyMount(myMPU6500.getGyrValues());
+  Vec3 accel, gyr;
+  imuReadOk = imuOk && readImu(accel, gyr);
+  if (imuReadOk) {
+    accel = applyMount({accel.x - accOffset.x, accel.y - accOffset.y, accel.z - accOffset.z});
+    gyr   = applyMount({gyr.x - gyrOffset.x, gyr.y - gyrOffset.y, gyr.z - gyrOffset.z});
 
     bodyAx = accel.x * GRAVITY_MS2;
     bodyAy = accel.y * GRAVITY_MS2;
@@ -1928,9 +2003,8 @@ void saveResumePoint() {
   resume.originLng = originLng;
   resume.hasOrigin = hasOrigin;
   resume.calOk = calOk;
-  xyzFloat a = myMPU6500.getAccOffsets(), g = myMPU6500.getGyrOffsets();
-  resume.accOffset[0] = a.x; resume.accOffset[1] = a.y; resume.accOffset[2] = a.z;
-  resume.gyrOffset[0] = g.x; resume.gyrOffset[1] = g.y; resume.gyrOffset[2] = g.z;
+  resume.accOffset = accOffset;
+  resume.gyrOffset = gyrOffset;
   resume.rpt = rpt;
   resume.magic = RESUME_MAGIC;
 }
@@ -1955,12 +2029,13 @@ void restoreFlight() {
   calOk = resume.calOk;
   imuCalibrated = resume.calOk;
   baroZeroed = true;
-  myMPU6500.setAccOffsets(xyzFloat(resume.accOffset[0], resume.accOffset[1], resume.accOffset[2]));
-  myMPU6500.setGyrOffsets(xyzFloat(resume.gyrOffset[0], resume.gyrOffset[1], resume.gyrOffset[2]));
+  accOffset = resume.accOffset;
+  gyrOffset = resume.gyrOffset;
   rpt = resume.rpt;
   rpt.resets++;
   if (bmeOk) {
-    posZ = 44330.0f * (1.0f - powf(bme.readPressure() / 100.0f / groundPressureHpa, 0.1903f));
+    float hpa = readBaroHpa();
+    if (hpa > 0.0f) posZ = 44330.0f * (1.0f - powf(hpa / groundPressureHpa, 0.1903f));
   }
   resetAltitudeFilter();
   kfV = resume.kfV;
@@ -1971,8 +2046,8 @@ void restoreFlight() {
 
 void zeroSensors() {
   if (bmeOk) {
-    float hpa = bme.readPressure() / 100.0f;
-    baroZeroed = hpa > 300.0f && hpa < 1100.0f;
+    float hpa = readBaroHpa();
+    baroZeroed = hpa > 0.0f;
     if (baroZeroed) groundPressureHpa = hpa;
   }
   if (imuOk) {
@@ -1996,7 +2071,7 @@ void zeroSensors() {
     hasOrigin = true;
   }
   if (bmeOk && !baroZeroed) calOk = false;
-  if (imuOk || bmeOk) Serial.println(calOk || !imuOk ? ">> [CAL] SENSORS ZEROED" : ">> [CAL] FAILED: keep it still and press ZERO");
+  if (imuOk || bmeOk) Serial.println((calOk || !imuOk) && (baroZeroed || !bmeOk) ? ">> [CAL] SENSORS ZEROED" : ">> [CAL] FAILED: keep it still and press ZERO");
 }
 
 void publishTelemetry() {
@@ -2041,7 +2116,7 @@ void publishTelemetry() {
 void sensorTick(float dt) {
   static uint8_t gpsTick = 0;
   static uint8_t checkTick = 0;
-  if (++checkTick >= BARO_EVERY_N || launchSampleCnt == 1) {   // A chip that lost power can look like a launch
+  if (++checkTick >= BARO_EVERY_N || launchSampleCnt == 1 || (imuOk && !imuReadOk)) {   // A chip that lost power can look like a launch
     checkTick = 0;
     checkSensors();
   }
@@ -2107,31 +2182,83 @@ void flushLog() {
   logLen = 0;
 }
 
-// Asks the card to reset (CMD0) and says what came back, because SD.begin() only says it failed
+// SD.begin() only says that it failed, so walk through the card's start-up slowly and say where it stops
+uint8_t sdCmd(uint8_t cmd, uint32_t arg, uint8_t crc) {
+  SPI.transfer(0xFF);
+  const uint8_t packet[] = {(uint8_t)(0x40 | cmd), (uint8_t)(arg >> 24), (uint8_t)(arg >> 16), (uint8_t)(arg >> 8), (uint8_t)arg, crc};
+  for (uint8_t b : packet) SPI.transfer(b);
+  uint8_t reply = 0xFF;
+  for (uint8_t i = 0; i < 10 && (reply & 0x80); i++) reply = SPI.transfer(0xFF);
+  return reply;
+}
+
 void printSdReason() {
-  const uint8_t cmd0[] = {0x40, 0x00, 0x00, 0x00, 0x00, 0x95};
+  uint8_t reply = 0xFF, echo[4] = {0, 0, 0, 0}, ocr = 0, token = 0xFF, sign[2] = {0, 0};
   pinMode(SD_CS_PIN, OUTPUT);
   digitalWrite(SD_CS_PIN, HIGH);
   SPI.begin();
   SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
-  for (uint8_t i = 0; i < 10; i++) SPI.transfer(0xFF);
+  for (uint8_t i = 0; i < 20; i++) SPI.transfer(0xFF);
   digitalWrite(SD_CS_PIN, LOW);
-  for (uint8_t b : cmd0) SPI.transfer(b);
-  uint8_t reply = 0xFF;
-  for (uint8_t i = 0; i < 10 && reply == 0xFF; i++) reply = SPI.transfer(0xFF);
+  const char* stage = "reset (CMD0)";
+  for (uint8_t i = 0; i < 3 && reply != 0x01; i++) reply = sdCmd(0, 0, 0x95);
+  bool answered = reply != 0xFF;
+  bool ok = reply == 0x01;
+  if (ok) {
+    stage = "voltage check (CMD8)";
+    reply = sdCmd(8, 0x1AA, 0x87);
+    if (reply == 0x01) for (uint8_t& b : echo) b = SPI.transfer(0xFF);
+    ok = (reply == 0x01 && echo[2] == 0x01 && echo[3] == 0xAA) || reply == 0x05;   // 5 = old card without CMD8
+  }
+  if (ok) {
+    stage = "power-up (ACMD41)";
+    uint32_t t0 = millis();
+    do {
+      sdCmd(55, 0, 0x01);
+      reply = sdCmd(41, 0x40000000, 0x01);
+      if (reply != 0x00) delay(10);
+    } while (reply != 0x00 && millis() - t0 < 1500);
+    ok = reply == 0x00;
+  }
+  if (ok) {
+    stage = "reading (CMD17)";
+    reply = sdCmd(58, 0, 0x01);
+    ocr = SPI.transfer(0xFF);
+    for (uint8_t i = 0; i < 3; i++) SPI.transfer(0xFF);
+    reply = sdCmd(17, 0, 0x01);
+    uint32_t t0 = millis();
+    while (reply == 0x00 && token == 0xFF && millis() - t0 < 500) token = SPI.transfer(0xFF);
+    ok = token == 0xFE;
+    for (uint16_t i = 0; ok && i < 512; i++) {
+      uint8_t b = SPI.transfer(0xFF);
+      if (i >= 510) sign[i - 510] = b;
+    }
+  }
   digitalWrite(SD_CS_PIN, HIGH);
   SPI.transfer(0xFF);
   SPI.endTransaction();
 
-  if (reply == 0xFF)      Serial.println("[FAIL] SD card: no answer. Check the card is pushed in, 3.3V, GND, CS 5, CLK 18, MISO 19, MOSI 23");
-  else if (reply == 0x01) Serial.println("[FAIL] SD card: answers but will not mount. Format it as FAT32 (32 GB or smaller)");
-  else                    Serial.printf("[FAIL] SD card: bad answer 0x%02X. Check MISO 19 and GND\n", reply);
+  if (!answered) {
+    Serial.println("[FAIL] SD card: no answer. Check the card is pushed in, 3.3V, GND, CS 5, CLK 18, MISO 19, MOSI 23");
+  } else if (!ok) {
+    Serial.printf("[FAIL] SD card: stopped at %s, reply 0x%02X, token 0x%02X, echo %02X%02X. Check its power and wires\n",
+                  stage, reply, token, echo[2], echo[3]);
+  } else if (sign[0] != 0x55 || sign[1] != 0xAA) {
+    Serial.printf("[FAIL] SD card: readable, but sector 0 ends %02X%02X instead of 55AA. Bad wire, or not formatted as FAT32\n", sign[0], sign[1]);
+  } else {
+    Serial.printf("[FAIL] SD card: reads fine slowly (OCR 0x%02X) but will not mount at 1 MHz. Shorten its wires, or format it as FAT32\n", ocr);
+  }
 }
 
 bool mountCard() {
   if (!SD.begin(SD_CS_PIN, SPI, 4000000) && !SD.begin(SD_CS_PIN, SPI, 1000000)) {   // Slower copes with long wires
     printSdReason();
     return false;
+  }
+  if (sdDrops > 0 && SD.exists(currentLogFile)) {   // Same card back after a dropout: carry on in the same file
+    Serial.println("[OK] SD card back, still logging to: " + currentLogFile);
+    sdOk = true;
+    return true;
   }
   currentLogFile = getNextLogFilename();
   logNumber = currentLogFile.substring(8, 10).toInt();
