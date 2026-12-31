@@ -26,8 +26,6 @@ constexpr uint8_t GPS_RX_PIN     = 16;
 constexpr uint8_t GPS_TX_PIN     = 17;
 constexpr uint8_t SD_CS_PIN      = 5;
 constexpr uint8_t STATUS_LED_PIN = 2;               // On-board blue LED (DevKit V1)
-constexpr uint8_t BME280_ADDR    = 0x76;
-constexpr uint8_t MPU6500_ADDR   = 0x68;
 
 // Timing & Watchdog Constants
 constexpr uint32_t WDT_TIMEOUT_SEC       = 15;      // Must exceed the ~10s a stalled Wi-Fi write can block
@@ -35,6 +33,8 @@ constexpr uint32_t SENSOR_INTERVAL_MS    = 10;      // 100 Hz sensor task
 constexpr uint8_t  BARO_EVERY_N          = 5;       // 20 Hz: a BME280 reading takes ~46 ms at x16
 constexpr uint8_t  GPS_EVERY_N           = 5;       // 20 Hz position blend
 constexpr uint32_t SERIAL_INTERVAL_MS    = 250;     // 4 Hz Serial Monitor
+constexpr uint32_t SENSOR_WAIT_MS        = 5000;    // How long startup waits for both sensors
+constexpr uint32_t SENSOR_RETRY_MS       = 3000;    // Then how often it looks again on the pad
 constexpr uint32_t LOG_FLUSH_INTERVAL_MS = 1000;    // 1 Hz SD card flush
 constexpr uint32_t ZERO_COOLDOWN_MS      = 5000;    // 5s rate limit on /zero
 constexpr uint32_t GPS_MAX_AGE_MS        = 2000;
@@ -88,7 +88,9 @@ const char* SUMMARY_FILE                 = "/flights.csv";
 // ============================================================================
 WebServer server(80);
 Preferences prefs;
-MPU6500_WE myMPU6500 = MPU6500_WE(&Wire, MPU6500_ADDR);
+uint8_t imuAddr = 0x68;   // Updated by the startup scan
+uint8_t bmeAddr = 0x76;
+MPU6500_WE myMPU6500 = MPU6500_WE(&Wire, imuAddr);
 Adafruit_BME280 bme;
 TinyGPSPlus gps;
 
@@ -134,8 +136,11 @@ float netVerticalAccel = 0.0f;
 float totalG = 1.0f;
 float pitch = 0.0f, roll = 0.0f, yaw = 0.0f;
 
-// Calibration
-bool calOk = false;
+// Calibration & connection health
+bool calOk         = false;
+bool imuCalibrated = false;
+bool baroZeroed    = false;
+volatile uint16_t imuDrops = 0, baroDrops = 0, sdDrops = 0;   // Times a working part stopped answering; ZERO clears them
 volatile bool zeroRequested = false;
 
 // Attitude quaternion (body to level frame) & filtered vertical motion
@@ -154,6 +159,8 @@ float predictedCoastSec = 0.0f;   // Time left to natural apogee
 // Flight analysis. Plain data, so it can be stored in flash as is. Times are ms after launch, 0 = not seen.
 constexpr uint8_t FLAG_ACCEL_CLIPPED = 1;
 constexpr uint8_t FLAG_FAST_DESCENT  = 2;
+constexpr uint8_t FLAG_NO_IMU        = 4;   // These two are per log row
+constexpr uint8_t FLAG_NO_BARO       = 8;
 struct FlightReport {
   float maxAlt, maxVz, maxG, maxMach, maxQPa, rodExitSpeed, maxSpinDps, burnoutAlt, burnoutTilt, bestDelay;
   float descentRate, driftSpeed, driftDeg, landDist, landDeg;
@@ -665,7 +672,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
   <script>
     const API_TOKEN = "MsnCtrl99";
-    let telem = { alt:0, vz:0, g:1.0, ax:0, ay:0, pitch:0, roll:0, yaw:0, px:0, py:0, lat:0, lng:0, sats:0, fix:false, state:0, met:0, maxAlt:0, maxVz:0, maxG:1.0, temp:0, hum:0, press:1013, sdErr:false, sdOk:true, bmeOk:true, imuOk:true, log:0, calOk:true, tilt:0, burn:false, eject:false, fast:false, pred:0, rssi:0, hdop:0, density:1.225, dropped:0 };
+    let telem = { alt:0, vz:0, g:1.0, ax:0, ay:0, pitch:0, roll:0, yaw:0, px:0, py:0, lat:0, lng:0, sats:0, fix:false, state:0, met:0, maxAlt:0, maxVz:0, maxG:1.0, temp:0, hum:0, press:1013, sdErr:false, sdOk:true, bmeOk:true, imuOk:true, log:0, calOk:true, tilt:0, burn:false, eject:false, fast:false, pred:0, rssi:0, hdop:0, density:1.225, dropped:0, imuDrops:0, baroDrops:0, sdDrops:0 };
     let pathHistory = [{x:0, y:0, z:0}];
 
     let voiceOn = false, lastRx = Date.now(), spoken = {}, reportState = -1;
@@ -700,6 +707,7 @@ const char index_html[] PROGMEM = R"rawliteral(
       const densityAlt = 44330.8 * (1 - Math.pow(d.density / 1.225, 0.23497));
       const checks = [
         ['Sensors', d.bmeOk && d.imuOk, d.bmeOk && d.imuOk ? 'OK' : 'MISSING'],
+        ['Connections', !(d.imuDrops + d.baroDrops + d.sdDrops), d.imuDrops + d.baroDrops + d.sdDrops ? `DROPPED: IMU ${d.imuDrops}, BARO ${d.baroDrops}, SD ${d.sdDrops}` : 'STEADY'],
         ['SD card', d.sdOk && !d.sdErr, d.sdOk && !d.sdErr ? 'LOG ' + d.log : 'FAULT'],
         ['Calibration', d.calOk, d.calOk ? 'OK' : 'STAND UP, PRESS ZERO'],
         ['Tilt under 30°', d.tilt < 30, d.tilt.toFixed(0) + '°' + (d.tilt < 30 ? '' : ' STAND UP')],
@@ -1181,6 +1189,10 @@ void handleDownload() {
     server.send(409, "text/plain", "LOCKED IN FLIGHT");
     return;
   }
+  if (!sdOk) {              // loggerTask may be changing the file name
+    server.send(404, "text/plain", "No SD card.");
+    return;
+  }
   // Optional ?n=1..99 selects an earlier flight, 0 the summary; default is the current log
   String logFile = currentLogFile;
   if (server.hasArg("n")) {
@@ -1188,7 +1200,7 @@ void handleDownload() {
     snprintf(fname, sizeof(fname), "/flight_%02d.csv", (int)server.arg("n").toInt());
     logFile = server.arg("n").toInt() == 0 ? SUMMARY_FILE : fname;
   }
-  if (!sdOk || !SD.exists(logFile)) {
+  if (!SD.exists(logFile)) {
     server.send(404, "text/plain", "No flight log found on SD card.");
     return;
   }
@@ -1229,7 +1241,7 @@ void handleData() {
     "\"state\":%u,\"met\":%lu,\"maxAlt\":%.1f,\"maxVz\":%.1f,\"maxG\":%.2f,\"temp\":%.1f,\"hum\":%.0f,\"press\":%.1f,\"sdErr\":%s,"
     "\"sdOk\":%s,\"bmeOk\":%s,\"imuOk\":%s,\"log\":%u,"
     "\"calOk\":%s,\"tilt\":%.1f,\"burn\":%s,\"eject\":%s,\"fast\":%s,\"pred\":%.1f,\"rssi\":%d,\"hdop\":%.1f,"
-    "\"density\":%.4f,\"dropped\":%lu}",
+    "\"density\":%.4f,\"dropped\":%lu,\"imuDrops\":%u,\"baroDrops\":%u,\"sdDrops\":%u}",
     t.agl, t.vz, t.totalG, t.ax, t.ay, t.pitch, t.roll, t.yaw,
     t.posX, t.posY, t.lat, t.lng, t.sats,
     t.fix ? "true" : "false",
@@ -1238,7 +1250,7 @@ void handleData() {
     sdOk ? "true" : "false", bmeOk ? "true" : "false", imuOk ? "true" : "false", (unsigned)logNumber,
     t.calOk ? "true" : "false", t.tilt, t.burnout ? "true" : "false", t.ejected ? "true" : "false",
     (t.flags & FLAG_FAST_DESCENT) ? "true" : "false", t.predicted, rssi, t.hdop,
-    t.density, (unsigned long)droppedRows);
+    t.density, (unsigned long)droppedRows, (unsigned)imuDrops, (unsigned)baroDrops, (unsigned)sdDrops);
   server.send(200, "application/json", buf);
 }
 
@@ -1310,6 +1322,8 @@ void configureImu() {
   myMPU6500.setGyrDLPF(MPU6500_DLPF_3);
 }
 
+bool imuHealthy();
+
 // Rocket must be still, and either upright or lying squarely on its side. Takes about 1.5 s.
 void calibrateImu() {
   myMPU6500.autoOffsets();
@@ -1326,8 +1340,209 @@ void calibrateImu() {
   xyzFloat g = myMPU6500.getGyrOffsets();
   float maxOffsetG  = fmaxf(fabsf(v[0]), fmaxf(fabsf(v[1]), fabsf(v[2]))) / RAW_PER_G;
   float maxGyroBias = fmaxf(fabsf(g.x), fmaxf(fabsf(g.y), fabsf(g.z))) / 131.0f;
-  calOk = maxOffsetG < CAL_MAX_OFFSET_G && maxGyroBias < CAL_MAX_GYRO_DPS;
   configureImu();
+  calOk = maxOffsetG < CAL_MAX_OFFSET_G && maxGyroBias < CAL_MAX_GYRO_DPS && imuHealthy();
+  imuCalibrated = calOk;
+}
+
+void readSensors(float dt);
+void levelAttitude();
+void zeroSensors();
+
+// ============================================================================
+// FINDING THE SENSORS
+// Used by setup() first, then only by sensorTask.
+// ============================================================================
+
+// Reads one register, or -1 if the chip does not answer. The sensor libraries hide such errors.
+int readReg(uint8_t addr, uint8_t reg) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission() != 0) return -1;
+  if (Wire.requestFrom(addr, (uint8_t)1) != 1) return -1;
+  return Wire.read();
+}
+
+// A powered sensor board holds this wire HIGH against the ESP32's weak pull-down
+bool wireIsHigh(uint8_t pin) {
+  pinMode(pin, INPUT_PULLDOWN);
+  delay(2);
+  return digitalRead(pin);
+}
+
+// Restarts the bus. A sensor cut off in the middle of a reading can hold SDA low
+// until it is clocked through the rest of its byte. Returns false if a wire is stuck low.
+bool restartI2c() {
+  Wire.end();
+  pinMode(I2C_SDA_PIN, OUTPUT_OPEN_DRAIN);
+  pinMode(I2C_SCL_PIN, OUTPUT_OPEN_DRAIN);
+  digitalWrite(I2C_SDA_PIN, HIGH);
+  for (uint8_t i = 0; i < 9; i++) {
+    digitalWrite(I2C_SCL_PIN, LOW);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SCL_PIN, HIGH);
+    delayMicroseconds(5);
+  }
+  digitalWrite(I2C_SCL_PIN, LOW);    // Finish with a STOP
+  digitalWrite(I2C_SDA_PIN, LOW);
+  delayMicroseconds(5);
+  digitalWrite(I2C_SCL_PIN, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(I2C_SDA_PIN, HIGH);
+
+  bool sdaHigh = wireIsHigh(I2C_SDA_PIN);
+  bool sclHigh = wireIsHigh(I2C_SCL_PIN);
+  if (!sdaHigh) Serial.println("[I2C] SDA (GPIO 21) is stuck LOW: sensors have no power, wire is off, or shorted to GND");
+  if (!sclHigh) Serial.println("[I2C] SCL (GPIO 22) is stuck LOW: sensors have no power, wire is off, or shorted to GND");
+
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
+  Wire.setTimeOut(20);
+  Wire.beginTransmission(0x08);      // The first probe after a restart can give a false hit
+  Wire.endTransmission();
+  return sdaHigh && sclHigh;
+}
+
+void printScan() {
+  char line[96] = "[SCAN] Found:";
+  size_t len = strlen(line);
+  uint8_t timeouts = 0;
+  for (uint8_t addr = 0x08; addr < 0x78 && timeouts < 3; addr++) {
+    Wire.beginTransmission(addr);
+    uint8_t err = Wire.endTransmission();
+    if (err == 5) timeouts++;
+    if (err == 0 && len < sizeof(line) - 8) len += snprintf(line + len, sizeof(line) - len, " 0x%02X", addr);
+  }
+  if (timeouts >= 3)                        Serial.println("[SCAN] Stopped, the bus is not responding");
+  else if (len == strlen("[SCAN] Found:"))  Serial.println("[SCAN] Nothing found");
+  else                                      Serial.println(line);
+}
+
+// These registers go back to their defaults if the chip loses power even for an instant,
+// so the right value proves the chip is connected and still set up.
+bool imuHealthy()  { return readReg(imuAddr, 0x1C) == 0x18; }   // 16 g range
+bool baroHealthy() { return readReg(bmeAddr, 0xF4) == 0x57; }   // x2 temp, x16 pressure, running
+
+bool startImu() {
+  xyzFloat accOffset = myMPU6500.getAccOffsets(), gyrOffset = myMPU6500.getGyrOffsets();
+  int id = -1;
+  for (uint8_t addr : {0x68, 0x69}) {
+    id = readReg(addr, 0x75);
+    if (id < 0) continue;
+    if (addr != imuAddr) new (&myMPU6500) MPU6500_WE(&Wire, addr);   // The library fixes the address when created
+    imuAddr = addr;
+    break;
+  }
+  if (id < 0) {
+    Serial.println("[FAIL] MPU-6500: no answer at 0x68 or 0x69");
+    return false;
+  }
+  if (id != 0x70) {
+    Serial.printf("[FAIL] MPU-6500: 0x%02X answers with chip ID 0x%02X instead of 0x70\n", imuAddr, id);
+    return false;
+  }
+  bool started = myMPU6500.init();
+  if (imuCalibrated) {               // Same chip back after a dropout: init() cleared its calibration
+    myMPU6500.setAccOffsets(accOffset);
+    myMPU6500.setGyrOffsets(gyrOffset);
+  }
+  configureImu();
+  if (!started || !imuHealthy()) {
+    Serial.printf("[FAIL] MPU-6500: found at 0x%02X but dropped out during setup\n", imuAddr);
+    return false;
+  }
+  Serial.printf("[OK] MPU-6500 motion sensor at 0x%02X\n", imuAddr);
+  return true;
+}
+
+bool startBaro() {
+  int id = -1;
+  for (uint8_t addr : {0x76, 0x77}) {
+    id = readReg(addr, 0xD0);
+    if (id < 0) continue;
+    bmeAddr = addr;
+    break;
+  }
+  if (id < 0) {
+    Serial.println("[FAIL] BME280: no answer at 0x76 or 0x77");
+    return false;
+  }
+  if (id != 0x60) {
+    Serial.printf("[FAIL] BME280: 0x%02X answers with chip ID 0x%02X instead of 0x60%s\n", bmeAddr, id,
+                  id == 0x58 ? " (this is a BMP280)" : "");
+    return false;
+  }
+  bool started = bme.begin(bmeAddr, &Wire);
+  // FILTER_OFF gives raw unfiltered barometric altitude for drift analysis
+  bme.setSampling(Adafruit_BME280::MODE_NORMAL,
+                  Adafruit_BME280::SAMPLING_X2,
+                  Adafruit_BME280::SAMPLING_X16,
+                  Adafruit_BME280::SAMPLING_X1,
+                  Adafruit_BME280::FILTER_OFF,
+                  Adafruit_BME280::STANDBY_MS_0_5);
+  if (!started || !baroHealthy()) {
+    Serial.printf("[FAIL] BME280: found at 0x%02X but dropped out during setup\n", bmeAddr);
+    return false;
+  }
+  delay(60);                         // One full reading at the new settings
+  Serial.printf("[OK] BME280 barometer at 0x%02X\n", bmeAddr);
+  return true;
+}
+
+// Scan, then start whatever is missing at the address where it was found
+void connectSensors() {
+  if (restartI2c()) printScan();
+  if (!imuOk) imuOk = startImu();
+  if (!bmeOk) bmeOk = startBaro();
+}
+
+// Run 20 times a second. A sensor that stops answering is reported, counted and restarted.
+void checkSensors() {
+  static uint32_t lastTryMs = 0;
+  static uint8_t  imuMisses = 0, baroMisses = 0;
+  bool onPad = flightState == STATE_STANDBY;
+  // In flight, a single failed check is not worth losing the attitude for
+  uint8_t limit = onPad ? 1 : 2;
+  imuMisses  = !imuOk || imuHealthy()  || imuHealthy()  ? 0 : imuMisses + 1;
+  baroMisses = !bmeOk || baroHealthy() || baroHealthy() ? 0 : baroMisses + 1;
+  if (imuMisses >= limit) {
+    imuMisses = 0;
+    imuOk = false;
+    attitudeValid = false;
+    imuDrops = imuDrops + 1;
+    lastTryMs = 0;
+    Serial.printf("[LOST] MPU-6500 dropped out at %.1f s (%u times). Check its wires.\n", millis() / 1000.0f, (unsigned)imuDrops);
+  }
+  if (baroMisses >= limit) {
+    baroMisses = 0;
+    bmeOk = false;
+    baroDrops = baroDrops + 1;
+    lastTryMs = 0;
+    Serial.printf("[LOST] BME280 dropped out at %.1f s (%u times). Check its wires.\n", millis() / 1000.0f, (unsigned)baroDrops);
+  }
+  if (imuOk && bmeOk) return;
+
+  if (lastTryMs != 0 && millis() - lastTryMs < (onPad ? SENSOR_RETRY_MS : 1000)) return;
+  bool hadImu = imuOk;
+  if (onPad) {
+    connectSensors();
+  } else {                           // In flight, skip the scan: every millisecond of data counts
+    restartI2c();
+    if (!imuOk) imuOk = startImu();
+    if (!bmeOk) bmeOk = startBaro();
+  }
+  lastTryMs = millis();
+
+  if (!onPad) return;
+  if ((imuOk && !imuCalibrated) || (bmeOk && !baroZeroed)) {
+    Serial.println("[CAL] Keep it still...");   // First time seen: calibrate before it can show GO
+    delay(500);
+    zeroSensors();
+  } else if (imuOk && !hadImu) {
+    delay(50);                       // Let the filter fill before levelling
+    readSensors(0.0f);
+    levelAttitude();
+    attitudeValid = true;
+  }
 }
 
 void readSensors(float dt) {
@@ -1335,14 +1550,18 @@ void readSensors(float dt) {
   static float   baroDt   = 0.0f;
   baroNew = false;
   baroDt += dt;
+  float hpa = 0.0f;
   if (bmeOk && ++baroTick >= BARO_EVERY_N) {
+    baroTick = 0;
+    hpa = bme.readPressure() / 100.0f;
+  }
+  if (hpa > 300.0f && hpa < 1100.0f) {   // The BME280's range; also skips failed readings
     prevPosZ = posZ;
-    currentPressureHpa = bme.readPressure() / 100.0f;
+    currentPressureHpa = hpa;
     posZ = 44330.0f * (1.0f - powf(currentPressureHpa / groundPressureHpa, 0.1903f));
     velZ = (posZ - prevPosZ) / baroDt;
     tempC = bme.readTemperature();
     humidityPct = bme.readHumidity();
-    baroTick = 0;
     baroDt = 0.0f;
     baroNew = true;
   }
@@ -1734,6 +1953,8 @@ void restoreFlight() {
   originLng = resume.originLng;
   hasOrigin = resume.hasOrigin;
   calOk = resume.calOk;
+  imuCalibrated = resume.calOk;
+  baroZeroed = true;
   myMPU6500.setAccOffsets(xyzFloat(resume.accOffset[0], resume.accOffset[1], resume.accOffset[2]));
   myMPU6500.setGyrOffsets(xyzFloat(resume.gyrOffset[0], resume.gyrOffset[1], resume.gyrOffset[2]));
   rpt = resume.rpt;
@@ -1749,7 +1970,11 @@ void restoreFlight() {
 }
 
 void zeroSensors() {
-  if (bmeOk) groundPressureHpa = bme.readPressure() / 100.0f;
+  if (bmeOk) {
+    float hpa = bme.readPressure() / 100.0f;
+    baroZeroed = hpa > 300.0f && hpa < 1100.0f;
+    if (baroZeroed) groundPressureHpa = hpa;
+  }
   if (imuOk) {
     calibrateImu();
     delay(50);              // Let the wider filter fill before levelling
@@ -1770,7 +1995,8 @@ void zeroSensors() {
     lastValidLng = originLng;
     hasOrigin = true;
   }
-  Serial.println(">> [CMD] SENSORS ZEROED");
+  if (bmeOk && !baroZeroed) calOk = false;
+  if (imuOk || bmeOk) Serial.println(calOk || !imuOk ? ">> [CAL] SENSORS ZEROED" : ">> [CAL] FAILED: keep it still and press ZERO");
 }
 
 void publishTelemetry() {
@@ -1780,7 +2006,7 @@ void publishTelemetry() {
   t.state = flightState;
   t.fix = gpsFix;
   t.calOk = calOk;
-  t.flags = rpt.flags;
+  t.flags = rpt.flags | (imuOk ? 0 : FLAG_NO_IMU) | (bmeOk ? 0 : FLAG_NO_BARO);
   t.burnout = rpt.burnoutMs != 0;
   t.ejected = rpt.ejectMs != 0;
   t.sats = currentSats;
@@ -1814,6 +2040,11 @@ void publishTelemetry() {
 
 void sensorTick(float dt) {
   static uint8_t gpsTick = 0;
+  static uint8_t checkTick = 0;
+  if (++checkTick >= BARO_EVERY_N || launchSampleCnt == 1) {   // A chip that lost power can look like a launch
+    checkTick = 0;
+    checkSensors();
+  }
   readSensors(dt);
   updateAttitude(dt);
   updateAltitudeFilter(dt);
@@ -1841,7 +2072,12 @@ void sensorTask(void*) {
 
     if (zeroRequested) {
       zeroRequested = false;
-      if (flightState == STATE_STANDBY) zeroSensors();
+      if (flightState == STATE_STANDBY) {
+        imuDrops = 0;
+        baroDrops = 0;
+        sdDrops = 0;
+        zeroSensors();
+      }
       wake = xTaskGetTickCount();
       lastUs = micros();
       continue;
@@ -1852,6 +2088,7 @@ void sensorTask(void*) {
     lastUs = nowUs;
     if (dt > 0.5f) dt = SENSOR_INTERVAL_MS / 1000.0f;
     sensorTick(dt);
+    if (xTaskGetTickCount() - wake > pdMS_TO_TICKS(100)) wake = xTaskGetTickCount();   // Reconnecting took a while; do not rush to catch up
   }
 }
 
@@ -1868,6 +2105,49 @@ void flushLog() {
   }
   if (written != logLen) sdError = true;
   logLen = 0;
+}
+
+// Asks the card to reset (CMD0) and says what came back, because SD.begin() only says it failed
+void printSdReason() {
+  const uint8_t cmd0[] = {0x40, 0x00, 0x00, 0x00, 0x00, 0x95};
+  pinMode(SD_CS_PIN, OUTPUT);
+  digitalWrite(SD_CS_PIN, HIGH);
+  SPI.begin();
+  SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+  for (uint8_t i = 0; i < 10; i++) SPI.transfer(0xFF);
+  digitalWrite(SD_CS_PIN, LOW);
+  for (uint8_t b : cmd0) SPI.transfer(b);
+  uint8_t reply = 0xFF;
+  for (uint8_t i = 0; i < 10 && reply == 0xFF; i++) reply = SPI.transfer(0xFF);
+  digitalWrite(SD_CS_PIN, HIGH);
+  SPI.transfer(0xFF);
+  SPI.endTransaction();
+
+  if (reply == 0xFF)      Serial.println("[FAIL] SD card: no answer. Check the card is pushed in, 3.3V, GND, CS 5, CLK 18, MISO 19, MOSI 23");
+  else if (reply == 0x01) Serial.println("[FAIL] SD card: answers but will not mount. Format it as FAT32 (32 GB or smaller)");
+  else                    Serial.printf("[FAIL] SD card: bad answer 0x%02X. Check MISO 19 and GND\n", reply);
+}
+
+bool mountCard() {
+  if (!SD.begin(SD_CS_PIN, SPI, 4000000) && !SD.begin(SD_CS_PIN, SPI, 1000000)) {   // Slower copes with long wires
+    printSdReason();
+    return false;
+  }
+  currentLogFile = getNextLogFilename();
+  logNumber = currentLogFile.substring(8, 10).toInt();
+  File f = SD.open(currentLogFile, FILE_WRITE);
+  if (!f) {
+    Serial.println("[FAIL] SD card: mounted, but could not create a file. Is it full or locked?");
+    SD.end();
+    return false;
+  }
+  f.println("t_ms,state,lat,lng,pos_x_m,pos_y_m,alt_m,vz_ms,total_g,lin_ax,lin_ay,pitch_deg,roll_deg,yaw_deg,temp_c,humidity_pct,"
+            "agl_m,vz_filt_ms,pred_apogee_m,ax,ay,az,gx_dps,gy_dps,gz_dps,tilt_deg,press_hpa,"
+            "sats,gps_alt_m,gps_speed_ms,hdop,burnout,ejected,flags");
+  f.close();
+  Serial.println("[OK] SD card, logging to: " + currentLogFile);
+  sdOk = true;
+  return true;
 }
 
 void logTelemetryRow(const LogRow& t) {
@@ -1917,6 +2197,7 @@ void loggerTick() {
   static LogRow t;
   static uint32_t rowCount = 0;
   static uint32_t lastFlashSaveMs = 0;
+  static uint32_t lastSdTryMs = 0;
   static uint8_t  savedState = STATE_STANDBY;
 
   // On the pad the newest second stays queued, so a launch is logged at full rate from 1 s before it
@@ -1927,6 +2208,18 @@ void loggerTick() {
     if (sdOk && rowCount++ % every == 0) logTelemetryRow(t);
   }
   uint32_t nowMs = millis();
+  if (now.state == STATE_STANDBY && (!sdOk || sdError) && nowMs - lastSdTryMs >= SENSOR_RETRY_MS) {
+    if (sdOk) {
+      Serial.println("[LOST] SD card stopped accepting data. Check its wires.");
+      SD.end();
+      sdOk = false;
+      sdDrops = sdDrops + 1;
+    }
+    logLen = 0;
+    sdError = false;
+    mountCard();
+    lastSdTryMs = millis();
+  }
   if (nowMs - lastLogFlushMs >= LOG_FLUSH_INTERVAL_MS) {
     flushLog();
     lastLogFlushMs = nowMs;
@@ -1957,7 +2250,8 @@ void loggerTask(void*) {
 // STATUS LIGHT
 // ============================================================================
 bool padReady(const Telemetry& t) {
-  return bmeOk && imuOk && sdOk && !sdError && t.calOk && t.tilt < PAD_MAX_TILT_DEG;
+  return bmeOk && imuOk && sdOk && !sdError && t.calOk && t.tilt < PAD_MAX_TILT_DEG &&
+         imuDrops + baroDrops + sdDrops == 0;
 }
 
 // Pad: one short blink every 2 s = ready, rapid = not ready. Flight: solid.
@@ -2005,73 +2299,25 @@ void setup() {
     prefs.getBytes("report", &lastReport, sizeof(lastReport));
   }
 
-  // Initialize I2C at 100kHz
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  Wire.setClock(100000);
-  delay(150);
-
-  // Ping both I2C addresses to wake devices cleanly
-  Wire.beginTransmission(BME280_ADDR);
-  Wire.endTransmission();
-  Wire.beginTransmission(MPU6500_ADDR);
-  Wire.endTransmission();
-  delay(50);
-
   Serial2.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
 
-  if (bme.begin(BME280_ADDR, &Wire)) {
-    bmeOk = true;
-    // FILTER_OFF gives raw unfiltered barometric altitude for drift analysis
-    bme.setSampling(Adafruit_BME280::MODE_NORMAL,
-                    Adafruit_BME280::SAMPLING_X2,
-                    Adafruit_BME280::SAMPLING_X16,
-                    Adafruit_BME280::SAMPLING_X1,
-                    Adafruit_BME280::FILTER_OFF,
-                    Adafruit_BME280::STANDBY_MS_0_5);
-    if (!resuming) groundPressureHpa = bme.readPressure() / 100.0f;
-    Serial.println("[OK] BME280 Barometer initialized (RAW FILTER_OFF).");
-  } else {
-    Serial.println("[WARN] BME280 init failed at 0x76.");
-  }
+  // Look for the sensors until both are up; anything still missing is retried on the pad
+  uint32_t searchStart = millis();
+  do {
+    connectSensors();
+    esp_task_wdt_reset();
+    if (!(imuOk && bmeOk)) delay(300);
+  } while (!(imuOk && bmeOk) && millis() - searchStart < (resuming ? 500 : SENSOR_WAIT_MS));
 
-  if (myMPU6500.init()) {
-    imuOk = true;
-    if (resuming) {
-      configureImu();
-    } else {
-      Serial.println("[CAL] Stand the rocket up and keep it still...");
-      delay(1500);
-    }
-    Serial.println("[OK] MPU-6500 16G IMU initialized.");
-  } else {
-    Serial.println("[WARN] MPU-6500 init failed at 0x68.");
-  }
-
-  // Initialize SD at 4 MHz on VSPI
-  if (SD.begin(SD_CS_PIN, SPI, 4000000)) {
-    sdOk = true;
-    currentLogFile = getNextLogFilename();
-    logNumber = currentLogFile.substring(8, 10).toInt();
-    File f = SD.open(currentLogFile, FILE_WRITE);
-    if (f) {
-      f.println("t_ms,state,lat,lng,pos_x_m,pos_y_m,alt_m,vz_ms,total_g,lin_ax,lin_ay,pitch_deg,roll_deg,yaw_deg,temp_c,humidity_pct,"
-                "agl_m,vz_filt_ms,pred_apogee_m,ax,ay,az,gx_dps,gy_dps,gz_dps,tilt_deg,press_hpa,"
-                "sats,gps_alt_m,gps_speed_ms,hdop,burnout,ejected,flags");
-      f.flush();
-      f.close();
-      Serial.println("[OK] Logging raw telemetry to: " + currentLogFile);
-    } else {
-      sdError = true;
-      Serial.println("[ERR] SD card mounted, but file creation failed.");
-    }
-  } else {
-    Serial.println("[WARN] MicroSD card not detected on CS GPIO 5.");
-  }
+  mountCard();
+  esp_task_wdt_reset();
 
   if (resuming) {
     restoreFlight();
     Serial.println("[RESUME] Reset in flight, carrying on");
-  } else {
+  } else if (imuOk || bmeOk) {
+    Serial.println("[CAL] Keep it still...");
+    delay(1500);
     zeroSensors();
   }
 
@@ -2113,9 +2359,10 @@ void loop() {
   if (nowMs - lastSerialMs >= SERIAL_INTERVAL_MS) {
     lastSerialMs = nowMs;
     const char* stateNames[] = {"STANDBY", "FLIGHT", "APOGEE", "LANDED"};
-    Serial.printf("[%s] Pos: %.1f,%.1f,%.1fm | LinA: %.2f,%.2f | P/R/Y: %.1f/%.1f/%.1f | GPS: %d sats%s\n",
+    Serial.printf("[%s] Pos: %.1f,%.1f,%.1fm | LinA: %.2f,%.2f | P/R/Y: %.1f/%.1f/%.1f | GPS: %d sats%s%s%s%s\n",
                   stateNames[t.state], t.posX, t.posY, t.agl, t.linAx, t.linAy,
                   t.pitch, t.roll, t.yaw, t.sats,
+                  imuOk ? "" : " [NO IMU]", bmeOk ? "" : " [NO BARO]", sdOk ? "" : " [NO SD]",
                   sdError ? " [SD_ERR]" : "");
   }
   delay(2);
