@@ -19,13 +19,23 @@ ESP32 flight computer for a model rocket. Uses only the parts in `flight_compute
 | Solid | In flight |
 | Counted blinks after landing | Peak altitude in metres, digit by digit (10 blinks = 0) |
 
+## If a part is not found
+
+Open the Serial Monitor at 115200 and press the EN button. The board scans for the sensors for up to 5 seconds, then keeps looking every 3 seconds until launch.
+
+- `[SCAN]` lists the addresses that answered.
+- `[FAIL]` says why a part did not start.
+- `[LOST]` means a part was working and then stopped answering, which points to a loose wire. The preflight panel stays on **NO-GO** and counts the dropouts until you press **ZERO**.
+
+A sensor that turns up late is calibrated before the panel can show **GO**, so keep the rocket still when you see `[CAL]`.
+
 ## Files on the SD card
 
 - `flight_NN.csv`: full log. 10 rows a second on the pad, 100 a second in flight, starting 1 second before launch.
 - `flights.csv`: one summary row per flight. Enter `0` in the download box to get it.
 
 In `flight_NN.csv`, `alt_m` and `vz_ms` are still the raw barometer values. `agl_m` and `vz_filt_ms` are the filtered ones.
-`flags`: 1 = acceleration went over the sensor's 16 g limit, 2 = descent faster than 15 m/s.
+`flags`: 1 = acceleration went over the sensor's 16 g limit, 2 = descent faster than 15 m/s, 4 = motion sensor not connected, 8 = barometer not connected (added together).
 
 ## Limits
 
