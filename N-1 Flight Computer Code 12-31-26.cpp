@@ -54,6 +54,10 @@ constexpr float LANDED_ALT_TOLERANCE_M   = 1.0f;
 constexpr float METERS_PER_DEG_LAT       = 111320.0f;
 
 // Flight Analysis Constants
+// Which sensor axis points at the nose: 0 = X, 1 = Y, 2 = Z; negative if its arrow points at the tail.
+// In the printed enclosure the MPU-6500 lies flat with its chip facing the nose: +Z.
+constexpr uint8_t MOUNT_UP_AXIS          = 2;
+constexpr bool  MOUNT_UP_NEGATIVE        = false;
 constexpr float LAUNCH_ROD_M             = 1.0f;    // Set to your launch rod length
 constexpr float PAD_MAX_TILT_DEG         = 30.0f;   // Model rocket safety code limit
 constexpr float PAD_TRACK_SEC            = 10.0f;   // How slowly the pad altitude follows pressure drift
@@ -130,10 +134,8 @@ float netVerticalAccel = 0.0f;
 float totalG = 1.0f;
 float pitch = 0.0f, roll = 0.0f, yaw = 0.0f;
 
-// Board mounting & calibration
-uint8_t upAxis     = 2;       // Sensor axis pointing up the rocket: 0 = X, 1 = Y, 2 = Z
-bool    upNegative = false;
-bool    calOk      = false;
+// Calibration
+bool calOk = false;
 volatile bool zeroRequested = false;
 
 // Attitude quaternion (body to level frame) & filtered vertical motion
@@ -200,8 +202,8 @@ volatile uint32_t droppedRows = 0;
 
 struct ResumePoint {
   uint32_t magic, metMs;
-  uint8_t state, upAxis;
-  bool hasOrigin, upNegative, calOk;
+  uint8_t state;
+  bool hasOrigin, calOk;
   float accOffset[3], gyrOffset[3];
   float groundPressureHpa, padAlt, kfV, padTempC, padDensity;
   double originLat, originLng;
@@ -700,7 +702,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         ['Sensors', d.bmeOk && d.imuOk, d.bmeOk && d.imuOk ? 'OK' : 'MISSING'],
         ['SD card', d.sdOk && !d.sdErr, d.sdOk && !d.sdErr ? 'LOG ' + d.log : 'FAULT'],
         ['Calibration', d.calOk, d.calOk ? 'OK' : 'STAND UP, PRESS ZERO'],
-        ['Tilt under 30°', d.tilt < 30, d.tilt.toFixed(0) + '°'],
+        ['Tilt under 30°', d.tilt < 30, d.tilt.toFixed(0) + '°' + (d.tilt < 30 ? '' : ' STAND UP')],
         ['GPS lock (optional)', d.fix && d.sats >= 5, d.sats + ' SATS, HDOP ' + d.hdop.toFixed(1), true]
       ];
       const go = checks.every(c => c[1] || c[3]);
@@ -1196,11 +1198,13 @@ void handleDownload() {
     return;
   }
   // Send in chunks so a long download keeps feeding the watchdog
-  server.setContentLength(f.size());
+  size_t left = f.size();   // The log may still be growing, so stop at the size promised here
+  server.setContentLength(left);
   server.send(200, "text/csv", "");
   static uint8_t chunk[1024];
   size_t n;
-  while (!inFlight() && (n = f.read(chunk, sizeof(chunk))) > 0) {
+  while (left > 0 && !inFlight() && (n = f.read(chunk, min(left, sizeof(chunk)))) > 0) {
+    left -= n;
     if (server.client().write(chunk, n) != n) break;
     esp_task_wdt_reset();
     delay(1);
@@ -1285,9 +1289,9 @@ void handleTrace() {
 // Everything from here to publishTelemetry() runs only inside sensorTask.
 // ============================================================================
 
-// Rotates a sensor reading so +Z points up the rocket, however the board is mounted
+// Rotates a sensor reading so +Z points at the nose
 xyzFloat applyMount(const xyzFloat& v) {
-  switch (upAxis * 2 + (upNegative ? 1 : 0)) {
+  switch (MOUNT_UP_AXIS * 2 + (MOUNT_UP_NEGATIVE ? 1 : 0)) {
     case 0:  return xyzFloat(v.y, v.z, v.x);    // +X up
     case 1:  return xyzFloat(v.z, v.y, -v.x);   // -X up
     case 2:  return xyzFloat(v.z, v.x, v.y);    // +Y up
@@ -1306,18 +1310,17 @@ void configureImu() {
   myMPU6500.setGyrDLPF(MPU6500_DLPF_3);
 }
 
-// Rocket must be still and vertical. Takes about 1.5 s.
+// Rocket must be still, and either upright or lying squarely on its side. Takes about 1.5 s.
 void calibrateImu() {
   myMPU6500.autoOffsets();
-  // autoOffsets() assumes +Z is up; undo that and find which axis really carries gravity
+  // autoOffsets() assumes +Z is up; undo that and take 1 g off whichever axis really carries gravity
   xyzFloat a = myMPU6500.getAccOffsets();
   float v[3] = {a.x, a.y, a.z + RAW_PER_G};
-  upAxis = 0;
+  uint8_t gAxis = 0;
   for (uint8_t i = 1; i < 3; i++) {
-    if (fabsf(v[i]) > fabsf(v[upAxis])) upAxis = i;
+    if (fabsf(v[i]) > fabsf(v[gAxis])) gAxis = i;
   }
-  upNegative = v[upAxis] < 0.0f;
-  v[upAxis] -= upNegative ? -RAW_PER_G : RAW_PER_G;
+  v[gAxis] -= v[gAxis] < 0.0f ? -RAW_PER_G : RAW_PER_G;
   myMPU6500.setAccOffsets(xyzFloat(v[0], v[1], v[2]));
 
   xyzFloat g = myMPU6500.getGyrOffsets();
@@ -1705,8 +1708,6 @@ void saveResumePoint() {
   resume.originLat = originLat;
   resume.originLng = originLng;
   resume.hasOrigin = hasOrigin;
-  resume.upAxis = upAxis;
-  resume.upNegative = upNegative;
   resume.calOk = calOk;
   xyzFloat a = myMPU6500.getAccOffsets(), g = myMPU6500.getGyrOffsets();
   resume.accOffset[0] = a.x; resume.accOffset[1] = a.y; resume.accOffset[2] = a.z;
@@ -1732,8 +1733,6 @@ void restoreFlight() {
   originLat = resume.originLat;
   originLng = resume.originLng;
   hasOrigin = resume.hasOrigin;
-  upAxis = resume.upAxis;
-  upNegative = resume.upNegative;
   calOk = resume.calOk;
   myMPU6500.setAccOffsets(xyzFloat(resume.accOffset[0], resume.accOffset[1], resume.accOffset[2]));
   myMPU6500.setGyrOffsets(xyzFloat(resume.gyrOffset[0], resume.gyrOffset[1], resume.gyrOffset[2]));
@@ -1882,8 +1881,8 @@ void logTelemetryRow(const LogRow& t) {
   }
   // The first 16 columns are unchanged, so older spreadsheets still work
   int n = snprintf(logBuf + logLen, LOG_BUF_SIZE - logLen,
-                   "%lu,%u,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.0f,"
-                   "%.2f,%.2f,%.1f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.2f,%d,%.1f,%.1f,%.1f,%d,%d,%u\n",
+                   "%lu,%u,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.1f,"
+                   "%.2f,%.2f,%.1f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.3f,%d,%.1f,%.1f,%.1f,%d,%d,%u\n",
                    (unsigned long)t.ms, (unsigned)t.state, latStr, lngStr,
                    t.posX, t.posY, t.rawAlt, t.rawVz, t.totalG,
                    t.linAx, t.linAy, t.pitch, t.roll, t.yaw, t.tempC, t.humidity,
