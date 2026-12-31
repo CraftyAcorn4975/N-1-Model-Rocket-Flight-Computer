@@ -1028,8 +1028,14 @@ void readSensors(float dt) {
     float accelRoll  = atan2f(accel.y, accel.z) * RAD_TO_DEG;
     float accelPitch = atan2f(-accel.x, sqrtf(accel.y * accel.y + accel.z * accel.z)) * RAD_TO_DEG;
 
-    roll  = COMP_FILTER_GYRO_WEIGHT * (roll  + gyr.x * dt) + COMP_FILTER_ACCEL_WEIGHT * accelRoll;
-    pitch = COMP_FILTER_GYRO_WEIGHT * (pitch + gyr.y * dt) + COMP_FILTER_ACCEL_WEIGHT * accelPitch;
+    // In flight the accelerometer reads thrust and drag, not gravity, so use the gyro alone
+    if (flightState == STATE_FLIGHT || flightState == STATE_APOGEE) {
+      roll  += gyr.x * dt;
+      pitch += gyr.y * dt;
+    } else {
+      roll  = COMP_FILTER_GYRO_WEIGHT * (roll  + gyr.x * dt) + COMP_FILTER_ACCEL_WEIGHT * accelRoll;
+      pitch = COMP_FILTER_GYRO_WEIGHT * (pitch + gyr.y * dt) + COMP_FILTER_ACCEL_WEIGHT * accelPitch;
+    }
 
     if (fabsf(gyr.z) > GYRO_YAW_DEADBAND_DPS) {
       yaw += gyr.z * dt;
