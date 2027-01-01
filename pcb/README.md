@@ -44,7 +44,7 @@ JLCPCB makes the boards and fits the small parts. The larger parts come loose fr
 
 1. Upload `order/n1-flight-computer-gerbers.zip`. Keep 4 layers, 5 pieces, 1.6 mm, 0.3 mm vias.
 2. Turn on PCB Assembly: Economic, top side, 2 pieces. Upload `JLCPCB-BOM.csv` and `JLCPCB-CPL.csv`.
-3. The eight parts in the LCSC list are left out on purpose.
+3. The ten parts in the LCSC list (U1, U3, U6, U7, J2 to J5, BZ1, SW1) are left out on purpose.
 4. In the placement preview, check that pin 1 of U2, U4, U5 and U8 is at the dot or arrow on the board, and that the USB socket faces the edge. D2 (the charge light) was the one part whose direction could not be confirmed. If it is backwards, only that light is affected.
 5. Apply the coupons, choose the cheapest shipping (Global Standard Direct Line) and read the tax line before paying.
 
