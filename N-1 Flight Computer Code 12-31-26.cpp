@@ -6,10 +6,30 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
-#include <Adafruit_Sensor.h>
-#include <Adafruit_BME280.h>
 #include <TinyGPSPlus.h>
 #include <cmath>
+
+// The same code runs on two boards. The choice under Tools > Board picks which one:
+//   ESP32 Dev Module    the hand-wired modules (MPU-6500, BME280, NEO-6M)
+//   ESP32C3 Dev Module  the custom circuit board in pcb/
+#if CONFIG_IDF_TARGET_ESP32C3
+#define CUSTOM_PCB 1
+#else
+#define CUSTOM_PCB 0
+#endif
+
+#if CUSTOM_PCB
+#include <RadioLib.h>
+#if !ARDUINO_USB_CDC_ON_BOOT
+#error "Set Tools > USB CDC On Boot to Enabled. The GPS uses the pins Serial would take otherwise."
+#endif
+#if RADIOLIB_VERSION_MAJOR < 8
+#error "Update the RadioLib library to version 8 or newer."
+#endif
+#else
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BME280.h>
+#endif
 
 // ============================================================================
 // CONFIGURATION & NAMED CONSTANTS
@@ -19,21 +39,47 @@ const char* AP_PASS        = "RktCtrl#2026!"; // WPA2, >= 8 chars
 const char* AUTH_TOKEN     = "MsnCtrl99";     // Required via X-Zero-Token header
 
 // Hardware Pins
+#if CUSTOM_PCB
+constexpr uint8_t I2C_SDA_PIN    = 0;
+constexpr uint8_t I2C_SCL_PIN    = 2;
+constexpr uint32_t I2C_HZ        = 400000;
+constexpr uint8_t GPS_RX_PIN     = 20;
+constexpr uint8_t GPS_TX_PIN     = 21;
+constexpr uint8_t SPI_SCK_PIN    = 10;
+constexpr uint8_t SPI_MISO_PIN   = 3;
+constexpr uint8_t SPI_MOSI_PIN   = 7;
+constexpr uint8_t SD_CS_PIN      = 9;               // Also the BOOT button
+constexpr uint8_t LORA_CS_PIN    = 8;
+constexpr uint8_t LORA_BUSY_PIN  = 5;
+constexpr uint8_t BUZZER_PIN     = 1;
+constexpr uint32_t BUZZER_HZ     = 4000;            // Where the MLT-5030 is loudest
+constexpr uint8_t BATTERY_PIN    = 4;
+constexpr float   BATTERY_DIVIDER = 2.0f;           // The pin sees half the battery voltage
+HardwareSerial& gpsSerial = Serial1;
+#else
 constexpr uint8_t I2C_SDA_PIN    = 21;
 constexpr uint8_t I2C_SCL_PIN    = 22;
+constexpr uint32_t I2C_HZ        = 100000;
 constexpr uint8_t GPS_RX_PIN     = 16;
 constexpr uint8_t GPS_TX_PIN     = 17;
+constexpr uint8_t SPI_SCK_PIN    = 18;
+constexpr uint8_t SPI_MISO_PIN   = 19;
+constexpr uint8_t SPI_MOSI_PIN   = 23;
 constexpr uint8_t SD_CS_PIN      = 5;
 constexpr uint8_t STATUS_LED_PIN = 2;               // On-board blue LED (DevKit V1)
+HardwareSerial& gpsSerial = Serial2;
+#endif
+constexpr BaseType_t APP_CORE    = portNUM_PROCESSORS - 1;   // Wi-Fi keeps core 0 where there are two
 
 // Timing & Watchdog Constants
 constexpr uint32_t WDT_TIMEOUT_SEC       = 15;      // Must exceed the ~10s a stalled Wi-Fi write can block
 constexpr uint32_t SENSOR_INTERVAL_MS    = 10;      // 100 Hz sensor task
-constexpr uint8_t  BARO_EVERY_N          = 5;       // 20 Hz: a BME280 reading takes ~46 ms at x16
+constexpr uint8_t  BARO_EVERY_N          = 5;       // 20 Hz: a BME280 reading takes ~46 ms at x16, an HP203B one ~33 ms
 constexpr uint8_t  GPS_EVERY_N           = 5;       // 20 Hz position blend
 constexpr uint32_t SERIAL_INTERVAL_MS    = 250;     // 4 Hz Serial Monitor
 constexpr uint32_t SENSOR_WAIT_MS        = 5000;    // How long startup waits for both sensors
 constexpr uint32_t SENSOR_RETRY_MS       = 3000;    // Then how often it looks again on the pad
+constexpr uint32_t FLIGHT_LOSS_MS        = 150;     // In flight, a shorter dropout is ridden out
 constexpr uint32_t LOG_FLUSH_INTERVAL_MS = 1000;    // 1 Hz SD card flush
 constexpr uint32_t ZERO_COOLDOWN_MS      = 5000;    // 5s rate limit on /zero
 constexpr uint32_t GPS_MAX_AGE_MS        = 2000;
@@ -41,8 +87,6 @@ constexpr uint32_t LANDING_STILL_MS      = 3000;
 
 // Raw Sensor Constants (No Smoothing / No Deadbands)
 constexpr float GRAVITY_MS2              = 9.81f;
-constexpr float IMU_COUNTS_PER_G         = 2048.0f;  // MPU-6500 in its 16 g range
-constexpr float IMU_COUNTS_PER_DPS       = 16.4f;    // and its 2000 deg/s range
 constexpr float GPS_FUSION_ALPHA         = 0.50f;   // 50/50 raw blend so both GPS & IMU drift show
 constexpr float LAUNCH_ACCEL_THRESH_MS2  = 7.5f;
 constexpr float LAUNCH_ALT_BACKUP_M      = 4.0f;
@@ -56,7 +100,8 @@ constexpr float METERS_PER_DEG_LAT       = 111320.0f;
 // Flight Analysis Constants
 // Which sensor axis points at the nose: 0 = X, 1 = Y, 2 = Z; negative if its arrow points at the tail.
 // In the printed enclosure the MPU-6500 lies flat with its chip facing the nose: +Z.
-constexpr uint8_t MOUNT_UP_AXIS          = 2;
+// On the custom board it is +Y.
+constexpr uint8_t MOUNT_UP_AXIS          = CUSTOM_PCB ? 1 : 2;
 constexpr bool  MOUNT_UP_NEGATIVE        = false;
 constexpr float LAUNCH_ROD_M             = 1.0f;    // Set to your launch rod length
 constexpr float PAD_MAX_TILT_DEG         = 30.0f;   // Model rocket safety code limit
@@ -67,6 +112,8 @@ constexpr float ATTITUDE_LEVEL_GAIN      = 1.0f;    // Pull towards gravity whil
 constexpr float CAL_MAX_OFFSET_G         = 0.25f;
 constexpr float CAL_MAX_GYRO_DPS         = 20.0f;
 constexpr float ACCEL_CLIP_G             = 15.8f;
+constexpr float BATTERY_LOW_V            = 3.6f;    // Not ready to fly below this
+constexpr float MAG_DECLINATION_DEG      = 0.0f;    // True north minus magnetic north at your field, east positive
 constexpr float EJECT_JUMP_G             = 3.0f;    // Estimate: tune from the first few flight logs
 constexpr float FAST_DESCENT_MS          = 15.0f;   // Faster than this means no working parachute
 constexpr float LANDED_SPIN_DPS          = 20.0f;
@@ -88,9 +135,8 @@ const char* SUMMARY_FILE                 = "/flights.csv";
 // ============================================================================
 WebServer server(80);
 Preferences prefs;
-uint8_t imuAddr = 0x68;   // Updated by the startup scan
-uint8_t bmeAddr = 0x76;
-Adafruit_BME280 bme;
+uint8_t imuAddr = 0;      // Set by the startup scan
+uint8_t bmeAddr = 0;
 TinyGPSPlus gps;
 
 enum FlightState : uint8_t {
@@ -124,6 +170,10 @@ float groundPressureHpa  = 1013.25f;
 float currentPressureHpa = 1013.25f;
 float tempC              = 0.0f;
 float humidityPct        = 0.0f;
+float batteryV           = 0.0f;  // Stays 0 on a board that cannot measure it
+volatile int8_t magState = CUSTOM_PCB ? 0 : -1;     // 2 = calibrated, 1 = needs turning, 0 = fault, -1 = no compass on this board
+volatile bool magSave    = false;
+volatile int8_t radioState = CUSTOM_PCB ? 0 : -1;   // 1 = sending, 0 = fault, -1 = no radio on this board
 
 // Position, Velocity & Inertial State
 float posX = 0.0f, posY = 0.0f, posZ = 0.0f;
@@ -137,6 +187,7 @@ float pitch = 0.0f, roll = 0.0f, yaw = 0.0f;
 
 struct Vec3 { float x, y, z; };
 Vec3 accOffset = {0, 0, 0}, gyrOffset = {0, 0, 0};   // g and deg/s, subtracted from every reading
+Vec3 magOffset = {0, 0, 0};                          // Field of the rocket itself, in gauss
 
 // Calibration & connection health
 bool calOk         = false;
@@ -200,11 +251,25 @@ struct LogRow {
   double lat, lng;
   float posX, posY, rawAlt, rawVz, agl, vz, predicted, totalG, linAx, linAy;
   float ax, ay, az, gx, gy, gz, pitch, roll, yaw, tilt;
-  float tempC, humidity, pressure, density, gpsAlt, gpsSpeed, hdop;
+  float tempC, humidity, pressure, density, gpsAlt, gpsSpeed, hdop, battV, heading;
 };
 struct Telemetry : LogRow {     // What the web page and status light see
   FlightReport rpt;
 };
+#if CUSTOM_PCB
+// Must match ground-station/ground-station.ino
+struct __attribute__((packed)) RadioPacket {
+  uint8_t  magic, version;
+  uint16_t seq;
+  uint32_t metMs;
+  uint8_t  state, status, flags, sats;      // status: 1 IMU, 2 barometer, 4 SD, 8 GPS fix, 16 ready, 32 burnout, 64 ejected
+  float    alt, vz, g, maxAlt;
+  int16_t  tiltDeg, headingDeg, tempC10;    // Heading is where the nose leans, -1 = not known
+  uint16_t battMv;
+  int32_t  lat, lng;                        // 1e-7 degrees, last known position
+  float    gpsAlt;
+};
+#endif
 Telemetry telem = {};
 portMUX_TYPE telemMux = portMUX_INITIALIZER_UNLOCKED;
 QueueHandle_t logQueue = nullptr;
@@ -246,6 +311,29 @@ bool isAuthenticated() {
   return server.hasHeader("X-Zero-Token") && server.header("X-Zero-Token") == AUTH_TOKEN;
 }
 
+#if CUSTOM_PCB
+// The ATGM336H takes text commands, plus binary ones for the settings that have no text form
+void sendPcas(const char* body) {
+  uint8_t sum = 0;
+  for (const char* c = body; *c; c++) sum ^= *c;
+  gpsSerial.printf("$%s*%02X\r\n", body, sum);
+}
+
+void setupGps() {
+  // CFG-NAVX with only its "motion model" bit set: 7 = airborne, below 4 g
+  const uint8_t airborne[] = {
+    0xBA, 0xCE, 44, 0, 0x06, 0x07,
+    0x01, 0, 0, 0,  7, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,
+    0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,
+    0x34, 0x00, 0x06, 0x07   // Checksum
+  };
+  gpsSerial.write(airborne, sizeof(airborne));
+  delay(100);
+  sendPcas("PCAS03,1,0,0,0,1,0,0,0,0,0,,,0,0");   // Only GGA and RMC, so 4 Hz fits in 9600 baud
+  delay(100);
+  sendPcas("PCAS02,250");               // 4 Hz
+}
+#else
 void setGPSAirborneMode() {
   const uint8_t ubxNav5[] = {
     0xB5, 0x62, 0x06, 0x24, 0x24, 0x00, 0xFF, 0xFF,
@@ -257,7 +345,7 @@ void setGPSAirborneMode() {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x54, 0x2C
   };
-  Serial2.write(ubxNav5, sizeof(ubxNav5));
+  gpsSerial.write(ubxNav5, sizeof(ubxNav5));
   delay(100);
 }
 
@@ -266,10 +354,10 @@ void sendUbx(uint8_t cls, uint8_t id, const uint8_t* payload, uint8_t len) {
   uint8_t a = 0, b = 0;
   for (uint8_t i = 2; i < 6; i++) { a += head[i]; b += a; }
   for (uint8_t i = 0; i < len; i++) { a += payload[i]; b += a; }
-  Serial2.write(head, sizeof(head));
-  Serial2.write(payload, len);
-  Serial2.write(a);
-  Serial2.write(b);
+  gpsSerial.write(head, sizeof(head));
+  gpsSerial.write(payload, len);
+  gpsSerial.write(a);
+  gpsSerial.write(b);
   delay(20);
 }
 
@@ -283,6 +371,12 @@ void setGPSFastRate() {
   const uint8_t rate[] = {0xFA, 0x00, 0x01, 0x00, 0x01, 0x00}; // 250 ms
   sendUbx(0x06, 0x08, rate, sizeof(rate));
 }
+
+void setupGps() {
+  setGPSAirborneMode();
+  setGPSFastRate();
+}
+#endif
 
 Telemetry latestTelemetry() {
   portENTER_CRITICAL(&telemMux);
@@ -675,7 +769,8 @@ const char index_html[] PROGMEM = R"rawliteral(
 
   <script>
     const API_TOKEN = "MsnCtrl99";
-    let telem = { alt:0, vz:0, g:1.0, ax:0, ay:0, pitch:0, roll:0, yaw:0, px:0, py:0, lat:0, lng:0, sats:0, fix:false, state:0, met:0, maxAlt:0, maxVz:0, maxG:1.0, temp:0, hum:0, press:1013, sdErr:false, sdOk:true, bmeOk:true, imuOk:true, log:0, calOk:true, tilt:0, burn:false, eject:false, fast:false, pred:0, rssi:0, hdop:0, density:1.225, dropped:0, imuDrops:0, baroDrops:0, sdDrops:0 };
+    const BATTERY_LOW_V = 3.6;
+    let telem = { alt:0, vz:0, g:1.0, ax:0, ay:0, pitch:0, roll:0, yaw:0, px:0, py:0, lat:0, lng:0, sats:0, fix:false, state:0, met:0, maxAlt:0, maxVz:0, maxG:1.0, temp:0, hum:0, press:1013, sdErr:false, sdOk:true, bmeOk:true, imuOk:true, log:0, calOk:true, tilt:0, burn:false, eject:false, fast:false, pred:0, rssi:0, hdop:0, density:1.225, dropped:0, imuDrops:0, baroDrops:0, sdDrops:0, batt:0, radio:-1, mag:-1, heading:-1 };
     let pathHistory = [{x:0, y:0, z:0}];
 
     let voiceOn = false, lastRx = Date.now(), spoken = {}, reportState = -1;
@@ -714,6 +809,9 @@ const char index_html[] PROGMEM = R"rawliteral(
         ['SD card', d.sdOk && !d.sdErr, d.sdOk && !d.sdErr ? 'LOG ' + d.log : 'FAULT'],
         ['Calibration', d.calOk, d.calOk ? 'OK' : 'STAND UP, PRESS ZERO'],
         ['Tilt under 30°', d.tilt < 30, d.tilt.toFixed(0) + '°' + (d.tilt < 30 ? '' : ' STAND UP')],
+        ...(d.batt > 0.5 ? [['Battery', d.batt >= BATTERY_LOW_V, d.batt.toFixed(2) + ' V' + (d.batt >= BATTERY_LOW_V ? '' : ' CHARGE')]] : []),
+        ...(d.mag >= 0 ? [['Compass (optional)', d.mag === 2, d.mag === 2 ? 'NOSE TO ' + d.heading + '°' : d.mag ? 'TURN ROCKET ALL WAYS' : 'FAULT', true]] : []),
+        ...(d.radio >= 0 ? [['Live radio (optional)', d.radio === 1, d.radio === 1 ? 'SENDING' : 'FAULT', true]] : []),
         ['GPS lock (optional)', d.fix && d.sats >= 5, d.sats + ' SATS, HDOP ' + d.hdop.toFixed(1), true]
       ];
       const go = checks.every(c => c[1] || c[3]);
@@ -1092,7 +1190,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         document.getElementById('g-now').innerText = data.g.toFixed(2);
         document.getElementById('max-g').innerText = data.maxG.toFixed(2) + 'G';
         document.getElementById('temp').innerText = data.temp.toFixed(1);
-        document.getElementById('hum').innerText = Math.round(data.hum);
+        document.getElementById('hum').innerText = data.hum ? Math.round(data.hum) : '--';
         document.getElementById('ax').innerText = data.ax.toFixed(1);
         document.getElementById('ay').innerText = data.ay.toFixed(1);
         document.getElementById('press').innerText = Math.round(data.press);
@@ -1244,7 +1342,7 @@ void handleData() {
     "\"state\":%u,\"met\":%lu,\"maxAlt\":%.1f,\"maxVz\":%.1f,\"maxG\":%.2f,\"temp\":%.1f,\"hum\":%.0f,\"press\":%.1f,\"sdErr\":%s,"
     "\"sdOk\":%s,\"bmeOk\":%s,\"imuOk\":%s,\"log\":%u,"
     "\"calOk\":%s,\"tilt\":%.1f,\"burn\":%s,\"eject\":%s,\"fast\":%s,\"pred\":%.1f,\"rssi\":%d,\"hdop\":%.1f,"
-    "\"density\":%.4f,\"dropped\":%lu,\"imuDrops\":%u,\"baroDrops\":%u,\"sdDrops\":%u}",
+    "\"density\":%.4f,\"dropped\":%lu,\"imuDrops\":%u,\"baroDrops\":%u,\"sdDrops\":%u,\"batt\":%.2f,\"radio\":%d,\"mag\":%d,\"heading\":%.0f}",
     t.agl, t.vz, t.totalG, t.ax, t.ay, t.pitch, t.roll, t.yaw,
     t.posX, t.posY, t.lat, t.lng, t.sats,
     t.fix ? "true" : "false",
@@ -1253,7 +1351,7 @@ void handleData() {
     sdOk ? "true" : "false", bmeOk ? "true" : "false", imuOk ? "true" : "false", (unsigned)logNumber,
     t.calOk ? "true" : "false", t.tilt, t.burnout ? "true" : "false", t.ejected ? "true" : "false",
     (t.flags & FLAG_FAST_DESCENT) ? "true" : "false", t.predicted, rssi, t.hdop,
-    t.density, (unsigned long)droppedRows, (unsigned)imuDrops, (unsigned)baroDrops, (unsigned)sdDrops);
+    t.density, (unsigned long)droppedRows, (unsigned)imuDrops, (unsigned)baroDrops, (unsigned)sdDrops, t.battV, radioState, magState, t.heading);
   server.send(200, "application/json", buf);
 }
 
@@ -1317,7 +1415,7 @@ Vec3 applyMount(const Vec3& v) {
 }
 
 // ============================================================================
-// I2C AND THE MPU-6500
+// I2C AND THE SENSOR CHIPS
 // ============================================================================
 
 uint8_t i2cError = 0;   // Last Wire error: 2 = no answer, 5 = timeout, 9 = answered but sent no data
@@ -1351,52 +1449,136 @@ bool regIs(uint8_t addr, uint8_t reg, uint8_t want) {
   return false;
 }
 
-// These registers go back to their defaults if the chip loses power even for an instant,
+struct RegSetting { uint8_t reg, value; };
+
+#if CUSTOM_PCB
+const char* IMU_NAME  = "LSM6DSV";
+const char* BARO_NAME = "HP203B";
+constexpr uint8_t IMU_ADDRS[]  = {0x6A, 0x6B};
+constexpr uint8_t BARO_ADDRS[] = {0x76, 0x77};
+constexpr uint8_t IMU_ID_REG = 0x0F, IMU_ID = 0x70;
+constexpr RegSetting IMU_SETTINGS[] = {
+  {0x12, 0x44},   // Each reading is kept whole while it is read
+  {0x15, 0x04},   // 2000 deg/s
+  {0x17, 0x23},   // 16 g, filter at a tenth of its rate: 48 Hz
+  {0x18, 0x08},   // That filter on
+  {0x10, 0x08},   // Accelerometer running at 480 Hz
+  {0x11, 0x07},   // Gyro running at 240 Hz
+};
+constexpr RegSetting IMU_HEALTH = {0x17, 0x23};
+#else
+const char* IMU_NAME  = "MPU-6500";
+const char* BARO_NAME = "BME280";
+constexpr uint8_t IMU_ADDRS[]  = {0x68, 0x69};
+constexpr uint8_t BARO_ADDRS[] = {0x76, 0x77};
+constexpr uint8_t IMU_ID_REG = 0x75, IMU_ID = 0x70;
+constexpr RegSetting IMU_SETTINGS[] = {
+  {0x6B, 0x01},   // Awake, best clock
+  {0x6C, 0x00},   // All axes on
+  {0x6A, 0x00},   // FIFO and I2C master off
+  {0x19, 0x00},   // No sample divider
+  {0x1A, 0x03},   // Gyro filter ~41 Hz, matched to the 100 Hz loop
+  {0x1B, 0x18},   // 2000 deg/s
+  {0x1D, 0x03},   // Accelerometer filter ~41 Hz
+  {0x1C, 0x18},   // 16 g
+};
+constexpr RegSetting IMU_HEALTH = {0x1C, 0x18};
+#endif
+
+// This register goes back to its default if the chip loses power even for an instant,
 // so the right value proves the chip is connected and still set up.
-bool imuHealthy()  { return regIs(imuAddr, 0x1C, 0x18); }   // 16 g range
-bool baroHealthy() { return regIs(bmeAddr, 0xF4, 0x57); }   // x2 temp, x16 pressure, running
+bool imuHealthy() { return regIs(imuAddr, IMU_HEALTH.reg, IMU_HEALTH.value); }
 
 // Sets the chip up without resetting it, and reads every setting back
 bool configureImu() {
-  const uint8_t settings[][2] = {
-    {0x6B, 0x01},   // Awake, best clock
-    {0x6C, 0x00},   // All axes on
-    {0x6A, 0x00},   // FIFO and I2C master off
-    {0x19, 0x00},   // No sample divider
-    {0x1A, 0x03},   // Gyro filter ~41 Hz, matched to the 100 Hz loop
-    {0x1B, 0x18},   // 2000 deg/s
-    {0x1D, 0x03},   // Accelerometer filter ~41 Hz
-    {0x1C, 0x18},   // 16 g
-  };
-  for (auto& s : settings) {
+  for (auto& s : IMU_SETTINGS) {
     bool ok = false;
     uint8_t writeError = 0;
     for (uint8_t tries = 0; tries < 5 && !ok; tries++) {
       Wire.beginTransmission(imuAddr);
-      Wire.write(s[0]);
-      Wire.write(s[1]);
+      Wire.write(s.reg);
+      Wire.write(s.value);
       writeError = Wire.endTransmission();
-      ok = regIs(imuAddr, s[0], s[1]);
+      ok = regIs(imuAddr, s.reg, s.value);
     }
     if (!ok) {
-      int got = readReg(imuAddr, s[0]);
-      Serial.printf("[FAIL] MPU-6500: setting 0x%02X should be 0x%02X, reads 0x%02X (write error %u, read error %u), chip ID reads 0x%02X\n",
-                    s[0], s[1], got & 0xFF, writeError, i2cError, readReg(imuAddr, 0x75) & 0xFF);
+      int got = readReg(imuAddr, s.reg);
+      Serial.printf("[FAIL] %s: setting 0x%02X should be 0x%02X, reads 0x%02X (write error %u, read error %u), chip ID reads 0x%02X\n",
+                    IMU_NAME, s.reg, s.value, got & 0xFF, writeError, i2cError, readReg(imuAddr, IMU_ID_REG) & 0xFF);
       return false;
     }
   }
   return true;
 }
 
+#if CUSTOM_PCB
+// Acceleration in g and rotation in deg/s, before offsets
+bool readImu(Vec3& acc, Vec3& gyr) {
+  uint8_t b[12];
+  if (!regIs(imuAddr, IMU_ID_REG, IMU_ID) || !readRegs(imuAddr, 0x22, b, sizeof(b))) return false;
+  auto counts = [&b](uint8_t i) { return (float)(int16_t)(b[i + 1] << 8 | b[i]); };
+  constexpr float DPS = 0.070f, G = 0.000488f;   // Per count, from the data sheet
+  gyr = {counts(0) * DPS, counts(2) * DPS, counts(4) * DPS};
+  acc = {counts(6) * G, counts(8) * G, counts(10) * G};
+  return true;
+}
+
+// The HP203B makes one reading per command, so each call collects the last one and orders the next
+constexpr uint8_t HP_CONVERT = 0x48;   // Pressure and temperature, 1024 samples, 32.8 ms
+constexpr uint8_t HP_READ    = 0x10;
+constexpr uint8_t HP_STATUS  = 0x8D;   // Bit 6 = finished
+uint8_t baroFails = 0;
+
+bool baroHealthy() { return baroFails < 4; }
+
+bool orderBaroReading() {
+  for (uint8_t tries = 0; tries < 3; tries++) {
+    Wire.beginTransmission(bmeAddr);
+    Wire.write(HP_CONVERT);
+    i2cError = Wire.endTransmission();
+    if (i2cError == 0) return true;
+  }
+  return false;
+}
+
+// Pressure in hPa, or 0 if there is no believable reading. Also sets tempC.
+float readBaroHpa() {
+  uint8_t b[6];
+  float hpa = 0.0f;
+  int status = readReg(bmeAddr, HP_STATUS);
+  for (uint8_t i = 0; i < 20 && status >= 0 && !(status & 0x40); i++) {   // Called early: let it finish
+    delay(2);
+    status = readReg(bmeAddr, HP_STATUS);
+  }
+  if (status >= 0 && readRegs(bmeAddr, HP_READ, b, sizeof(b))) {
+    int32_t t = (b[0] & 0x0F) << 16 | b[1] << 8 | b[2];      // 20 bits, signed
+    if (t & 0x80000) t -= 0x100000;
+    hpa = ((b[3] & 0x0F) << 16 | b[4] << 8 | b[5]) / 100.0f;
+    if (hpa > 300.0f && hpa < 1200.0f) tempC = t / 100.0f;
+    else hpa = 0.0f;
+  }
+  orderBaroReading();
+  if (hpa > 0.0f) baroFails = 0;
+  else if (baroFails < 255) baroFails++;
+  return hpa;
+}
+
+void readClimate() {}                // Temperature comes with the pressure, and there is no humidity sensor
+#else
+Adafruit_BME280 bme;
+
 // Acceleration in g and rotation in deg/s, before offsets
 bool readImu(Vec3& acc, Vec3& gyr) {
   uint8_t b[14];
-  if (!regIs(imuAddr, 0x75, 0x70) || !readRegs(imuAddr, 0x3B, b, sizeof(b))) return false;
+  if (!regIs(imuAddr, IMU_ID_REG, IMU_ID) || !readRegs(imuAddr, 0x3B, b, sizeof(b))) return false;
   auto counts = [&b](uint8_t i) { return (float)(int16_t)(b[i] << 8 | b[i + 1]); };
-  acc = {counts(0) / IMU_COUNTS_PER_G, counts(2) / IMU_COUNTS_PER_G, counts(4) / IMU_COUNTS_PER_G};
-  gyr = {counts(8) / IMU_COUNTS_PER_DPS, counts(10) / IMU_COUNTS_PER_DPS, counts(12) / IMU_COUNTS_PER_DPS};
+  constexpr float PER_G = 2048.0f, PER_DPS = 16.4f;      // 16 g and 2000 deg/s ranges
+  acc = {counts(0) / PER_G, counts(2) / PER_G, counts(4) / PER_G};
+  gyr = {counts(8) / PER_DPS, counts(10) / PER_DPS, counts(12) / PER_DPS};
   return true;
 }
+
+bool baroHealthy() { return regIs(bmeAddr, 0xF4, 0x57); }   // x2 temp, x16 pressure, running
 
 // Pressure in hPa, or 0 if there is no believable reading (the BME280 covers 300 to 1100)
 float readBaroHpa() {
@@ -1407,6 +1589,12 @@ float readBaroHpa() {
   }
   return 0.0f;
 }
+
+void readClimate() {
+  tempC = bme.readTemperature();
+  humidityPct = bme.readHumidity();
+}
+#endif
 
 void calibrateImu() {
   constexpr uint16_t SAMPLES = 400;
@@ -1478,10 +1666,10 @@ bool restartI2c() {
 
   bool sdaHigh = wireIsHigh(I2C_SDA_PIN);
   bool sclHigh = wireIsHigh(I2C_SCL_PIN);
-  if (!sdaHigh) Serial.println("[I2C] SDA (GPIO 21) is stuck LOW: sensors have no power, wire is off, or shorted to GND");
-  if (!sclHigh) Serial.println("[I2C] SCL (GPIO 22) is stuck LOW: sensors have no power, wire is off, or shorted to GND");
+  if (!sdaHigh) Serial.printf("[I2C] SDA (GPIO %u) is stuck LOW: sensors have no power, wire is off, or shorted to GND\n", I2C_SDA_PIN);
+  if (!sclHigh) Serial.printf("[I2C] SCL (GPIO %u) is stuck LOW: sensors have no power, wire is off, or shorted to GND\n", I2C_SCL_PIN);
 
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_HZ);
   Wire.setTimeOut(20);
   Wire.beginTransmission(0x08);      // The first probe after a restart can give a false hit
   Wire.endTransmission();
@@ -1492,7 +1680,7 @@ void printScan() {
   char line[96] = "[SCAN] Found:";
   size_t len = strlen(line);
   uint8_t timeouts = 0;
-  for (uint8_t addr = 0x08; addr < 0x78 && timeouts < 3; addr++) {
+  for (uint8_t addr = 0x08; addr < (CUSTOM_PCB ? 0x7D : 0x78) && timeouts < 3; addr++) {
     Wire.beginTransmission(addr);
     uint8_t err = Wire.endTransmission();
     if (err == 5) timeouts++;
@@ -1504,8 +1692,8 @@ void printScan() {
 }
 
 // Looks for a chip at two addresses. Returns the ID it gives, or -1 if neither answers.
-int findChip(uint8_t addrA, uint8_t addrB, uint8_t idReg, uint8_t want, uint8_t& found) {
-  for (uint8_t addr : {addrA, addrB}) {
+int findChip(const uint8_t (&addrs)[2], uint8_t idReg, uint8_t want, uint8_t& found) {
+  for (uint8_t addr : addrs) {
     int id = regIs(addr, idReg, want) ? want : readReg(addr, idReg);
     if (id < 0) continue;
     found = addr;
@@ -1515,23 +1703,40 @@ int findChip(uint8_t addrA, uint8_t addrB, uint8_t idReg, uint8_t want, uint8_t&
 }
 
 bool startImu() {
-  int id = findChip(0x68, 0x69, 0x75, 0x70, imuAddr);
+  int id = findChip(IMU_ADDRS, IMU_ID_REG, IMU_ID, imuAddr);
   if (id < 0) {
-    Serial.printf("[FAIL] MPU-6500: no answer at 0x68 or 0x69 (I2C error %u)\n", i2cError);
+    Serial.printf("[FAIL] %s: no answer at 0x%02X or 0x%02X (I2C error %u)\n", IMU_NAME, IMU_ADDRS[0], IMU_ADDRS[1], i2cError);
     return false;
   }
-  if (id != 0x70) {
-    Serial.printf("[FAIL] MPU-6500: 0x%02X answers with chip ID 0x%02X instead of 0x70\n", imuAddr, id);
+  if (id != IMU_ID) {
+    Serial.printf("[FAIL] %s: 0x%02X answers with chip ID 0x%02X instead of 0x%02X\n", IMU_NAME, imuAddr, id, IMU_ID);
     return false;
   }
   if (!configureImu()) return false;
   delay(50);                         // Let the filters fill at the new settings
-  Serial.printf("[OK] MPU-6500 motion sensor at 0x%02X\n", imuAddr);
+  Serial.printf("[OK] %s motion sensor at 0x%02X\n", IMU_NAME, imuAddr);
   return true;
 }
 
+#if CUSTOM_PCB
 bool startBaro() {
-  int id = findChip(0x76, 0x77, 0xD0, 0x60, bmeAddr);
+  for (uint8_t addr : BARO_ADDRS) {
+    bmeAddr = addr;                  // The HP203B has no chip ID, so a believable reading is the proof
+    if (!orderBaroReading()) continue;
+    if (readBaroHpa() > 0.0f) {
+      Serial.printf("[OK] %s barometer at 0x%02X\n", BARO_NAME, bmeAddr);
+      return true;
+    }
+    Serial.printf("[FAIL] %s: 0x%02X answers, but gives no believable pressure (status 0x%02X)\n",
+                  BARO_NAME, addr, readReg(addr, HP_STATUS) & 0xFF);
+    return false;
+  }
+  Serial.printf("[FAIL] %s: no answer at 0x%02X or 0x%02X\n", BARO_NAME, BARO_ADDRS[0], BARO_ADDRS[1]);
+  return false;
+}
+#else
+bool startBaro() {
+  int id = findChip(BARO_ADDRS, 0xD0, 0x60, bmeAddr);
   if (id < 0) {
     Serial.println("[FAIL] BME280: no answer at 0x76 or 0x77");
     return false;
@@ -1559,37 +1764,68 @@ bool startBaro() {
   Serial.printf("[OK] BME280 barometer at 0x%02X\n", bmeAddr);
   return true;
 }
+#endif
+
+#if CUSTOM_PCB
+constexpr uint8_t MAG_ADDR = 0x7C;   // QMC6309
+
+// Returns the new magState
+int8_t startMag() {
+  if (!regIs(MAG_ADDR, 0x00, 0x90)) {
+    Serial.printf("[FAIL] QMC6309 compass: no answer at 0x%02X\n", MAG_ADDR);
+    return 0;
+  }
+  for (RegSetting set : {RegSetting{0x0B, 0x28}, RegSetting{0x0A, 0x61}}) {   // 50 Hz, 8 gauss; then filters on, running
+    Wire.beginTransmission(MAG_ADDR);
+    Wire.write(set.reg);
+    Wire.write(set.value);
+    Wire.endTransmission();
+    if (!regIs(MAG_ADDR, set.reg, set.value)) {
+      Serial.printf("[FAIL] QMC6309 compass: setting 0x%02X did not stick\n", set.reg);
+      return 0;
+    }
+  }
+  bool known = prefs.getBytesLength("mag") == sizeof(magOffset);
+  if (known) prefs.getBytes("mag", &magOffset, sizeof(magOffset));
+  Serial.printf("[OK] QMC6309 compass at 0x%02X%s\n", MAG_ADDR, known ? "" : ", turn the rocket in every direction to calibrate it");
+  return known ? 2 : 1;
+}
+#endif
 
 // Scan, then start whatever is missing at the address where it was found
 void connectSensors() {
   if (restartI2c()) printScan();
   if (!imuOk) imuOk = startImu();
   if (!bmeOk) bmeOk = startBaro();
+#if CUSTOM_PCB
+  if (magState == 0) magState = startMag();
+#endif
 }
 
 // Run 20 times a second. A sensor that stops answering is reported, counted and restarted.
 void checkSensors() {
   static uint32_t lastTryMs = 0;
-  static uint8_t  imuMisses = 0, baroMisses = 0;
+  static uint32_t imuGoodMs = 0, baroGoodMs = 0;
   bool onPad = flightState == STATE_STANDBY;
-  // In flight, a single failed check is not worth losing the attitude for
-  uint8_t limit = onPad ? 1 : 2;
-  imuMisses  = !imuOk || imuHealthy()  ? 0 : imuMisses + 1;
-  baroMisses = !bmeOk || baroHealthy() ? 0 : baroMisses + 1;
-  if (imuMisses >= limit) {
-    imuMisses = 0;
+  // In flight, a short glitch is not worth losing the attitude for
+  uint32_t allowedMs = onPad ? 0 : FLIGHT_LOSS_MS;
+  uint32_t nowMs = millis();
+  bool imuMissed  = imuOk && !imuHealthy();
+  bool baroMissed = bmeOk && !baroHealthy();
+  if (!imuMissed)  imuGoodMs  = nowMs;
+  if (!baroMissed) baroGoodMs = nowMs;
+  if (imuMissed && nowMs - imuGoodMs >= allowedMs) {
     imuOk = false;
     attitudeValid = false;
     imuDrops = imuDrops + 1;
     lastTryMs = 0;
-    Serial.printf("[LOST] MPU-6500 dropped out at %.1f s (%u times). Check its wires.\n", millis() / 1000.0f, (unsigned)imuDrops);
+    Serial.printf("[LOST] %s dropped out at %.1f s (%u times). Check its wires.\n", IMU_NAME, millis() / 1000.0f, (unsigned)imuDrops);
   }
-  if (baroMisses >= limit) {
-    baroMisses = 0;
+  if (baroMissed && nowMs - baroGoodMs >= allowedMs) {
     bmeOk = false;
     baroDrops = baroDrops + 1;
     lastTryMs = 0;
-    Serial.printf("[LOST] BME280 dropped out at %.1f s (%u times). Check its wires.\n", millis() / 1000.0f, (unsigned)baroDrops);
+    Serial.printf("[LOST] %s dropped out at %.1f s (%u times). Check its wires.\n", BARO_NAME, millis() / 1000.0f, (unsigned)baroDrops);
   }
   if (imuOk && bmeOk) return;
   if (onPad && launchSampleCnt > 0) return;   // May be the start of a launch; decide on the next check
@@ -1633,8 +1869,7 @@ void readSensors(float dt) {
     currentPressureHpa = hpa;
     posZ = 44330.0f * (1.0f - powf(currentPressureHpa / groundPressureHpa, 0.1903f));
     velZ = (posZ - prevPosZ) / baroDt;
-    tempC = bme.readTemperature();
-    humidityPct = bme.readHumidity();
+    readClimate();
     baroDt = 0.0f;
     baroNew = true;
   }
@@ -1651,6 +1886,60 @@ void readSensors(float dt) {
     gyroX = gyr.x; gyroY = gyr.y; gyroZ = gyr.z;
     totalG = sqrtf(accel.x * accel.x + accel.y * accel.y + accel.z * accel.z);
   }
+}
+
+#if CUSTOM_PCB
+// At rest, turns the attitude so its Y axis points to true north. The gyro carries it on in flight.
+void updateCompass() {
+  constexpr float PER_GAUSS = 4000.0f;
+  static Vec3 lo, hi;
+  static bool started = false;
+  uint8_t b[6];
+  if (magState < 1 || !readRegs(MAG_ADDR, 0x01, b, sizeof(b))) return;
+  auto gauss = [&b](uint8_t i) { return (int16_t)(b[i + 1] << 8 | b[i]) / PER_GAUSS; };
+  Vec3 m = {gauss(0), gauss(2), gauss(4)};
+
+  // Turned in every direction, each axis swings by twice the Earth's field (about 1 gauss).
+  // The middle of each swing is the steady field of the battery, rods and other parts.
+  if (flightState == STATE_STANDBY) {
+    if (!started) lo = hi = m;
+    started = true;
+    lo = {fminf(lo.x, m.x), fminf(lo.y, m.y), fminf(lo.z, m.z)};
+    hi = {fmaxf(hi.x, m.x), fmaxf(hi.y, m.y), fmaxf(hi.z, m.z)};
+    float least = fminf(hi.x - lo.x, fminf(hi.y - lo.y, hi.z - lo.z));
+    float most  = fmaxf(hi.x - lo.x, fmaxf(hi.y - lo.y, hi.z - lo.z));
+    if (most > 1.5f) started = false;        // A magnet came close: start over
+    else if (least > 0.7f) {
+      Vec3 mid = {(lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2};
+      if (magState == 1) Serial.println("[CAL] Compass calibrated");
+      if (fabsf(mid.x - magOffset.x) + fabsf(mid.y - magOffset.y) + fabsf(mid.z - magOffset.z) > 0.02f || magState == 1) {
+        magOffset = mid;
+        magSave = true;
+      }
+      magState = 2;
+    }
+  }
+
+  bool grounded = flightState == STATE_STANDBY || flightState == STATE_LANDED;
+  if (magState != 2 || !imuOk || !grounded || fabsf(totalG - 1.0f) > 0.1f) return;
+  Vec3 v = applyMount({m.x - magOffset.x, m.y - magOffset.y, m.z - magOffset.z});
+  float east  = (1.0f - 2.0f * (qy * qy + qz * qz)) * v.x + 2.0f * (qx * qy - qw * qz) * v.y + 2.0f * (qx * qz + qw * qy) * v.z;
+  float north = 2.0f * (qx * qy + qw * qz) * v.x + (1.0f - 2.0f * (qx * qx + qz * qz)) * v.y + 2.0f * (qy * qz - qw * qx) * v.z;
+  float turn = atan2f(east, north) * RAD_TO_DEG - MAG_DECLINATION_DEG;   // How far the attitude is off, clockwise
+  if (turn > 180.0f) turn -= 360.0f;
+  if (turn < -180.0f) turn += 360.0f;
+  float h = (fabsf(turn) > 10.0f ? turn : turn * 0.05f) * 0.5f * DEG_TO_RAD;
+  float c = cosf(h), d = sinf(h);
+  float w = c * qw - d * qz, x = c * qx - d * qy, y = c * qy + d * qx, z = c * qz + d * qw;
+  qw = w; qx = x; qy = y; qz = z;
+}
+#endif
+
+// True compass direction the nose leans towards, or -1 if it is not known
+float noseHeading() {
+  if (magState != 2 || !imuOk || !(attitudeValid || flightState == STATE_LANDED)) return -1.0f;
+  float deg = atan2f(qx * qz + qw * qy, qy * qz - qw * qx) * RAD_TO_DEG;
+  return deg < 0.0f ? deg + 360.0f : deg;
 }
 
 // Sets attitude from gravity alone (rocket must be at rest)
@@ -2074,6 +2363,13 @@ void zeroSensors() {
   if (imuOk || bmeOk) Serial.println((calOk || !imuOk) && (baroZeroed || !bmeOk) ? ">> [CAL] SENSORS ZEROED" : ">> [CAL] FAILED: keep it still and press ZERO");
 }
 
+void readBattery() {
+#if CUSTOM_PCB
+  float v = analogReadMilliVolts(BATTERY_PIN) * BATTERY_DIVIDER / 1000.0f;
+  batteryV = batteryV == 0.0f ? v : batteryV + (v - batteryV) * 0.05f;   // Smoothed over about a second
+#endif
+}
+
 void publishTelemetry() {
   Telemetry t;
   t.ms = millis();
@@ -2097,6 +2393,8 @@ void publishTelemetry() {
   t.gpsAlt = gps.altitude.meters();
   t.gpsSpeed = gps.speed.mps();
   t.hdop = gps.hdop.hdop();
+  t.battV = batteryV;
+  t.heading = noseHeading();
   t.rpt = rpt;
 
   portENTER_CRITICAL(&telemMux);
@@ -2129,6 +2427,10 @@ void sensorTick(float dt) {
   if (++gpsTick >= GPS_EVERY_N) {
     gpsTick = 0;
     updateGPSFusion();
+    readBattery();
+#if CUSTOM_PCB
+    updateCompass();
+#endif
   }
   updateFlightState();
   saveResumePoint();
@@ -2143,7 +2445,7 @@ void sensorTask(void*) {
   for (;;) {
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(SENSOR_INTERVAL_MS));
     esp_task_wdt_reset();
-    while (Serial2.available() > 0) gps.encode(Serial2.read());
+    while (gpsSerial.available() > 0) gps.encode(gpsSerial.read());
 
     if (zeroRequested) {
       zeroRequested = false;
@@ -2239,7 +2541,8 @@ void printSdReason() {
   SPI.endTransaction();
 
   if (!answered) {
-    Serial.println("[FAIL] SD card: no answer. Check the card is pushed in, 3.3V, GND, CS 5, CLK 18, MISO 19, MOSI 23");
+    Serial.printf("[FAIL] SD card: no answer. Check the card is pushed in, 3.3V, GND, CS %u, CLK %u, MISO %u, MOSI %u\n",
+                  SD_CS_PIN, SPI_SCK_PIN, SPI_MISO_PIN, SPI_MOSI_PIN);
   } else if (!ok) {
     Serial.printf("[FAIL] SD card: stopped at %s, reply 0x%02X, token 0x%02X, echo %02X%02X. Check its power and wires\n",
                   stage, reply, token, echo[2], echo[3]);
@@ -2270,7 +2573,7 @@ bool mountCard() {
   }
   f.println("t_ms,state,lat,lng,pos_x_m,pos_y_m,alt_m,vz_ms,total_g,lin_ax,lin_ay,pitch_deg,roll_deg,yaw_deg,temp_c,humidity_pct,"
             "agl_m,vz_filt_ms,pred_apogee_m,ax,ay,az,gx_dps,gy_dps,gz_dps,tilt_deg,press_hpa,"
-            "sats,gps_alt_m,gps_speed_ms,hdop,burnout,ejected,flags");
+            "sats,gps_alt_m,gps_speed_ms,hdop,burnout,ejected,flags,batt_v,heading_deg");
   f.close();
   Serial.println("[OK] SD card, logging to: " + currentLogFile);
   sdOk = true;
@@ -2289,13 +2592,13 @@ void logTelemetryRow(const LogRow& t) {
   // The first 16 columns are unchanged, so older spreadsheets still work
   int n = snprintf(logBuf + logLen, LOG_BUF_SIZE - logLen,
                    "%lu,%u,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.1f,"
-                   "%.2f,%.2f,%.1f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.3f,%d,%.1f,%.1f,%.1f,%d,%d,%u\n",
+                   "%.2f,%.2f,%.1f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.3f,%d,%.1f,%.1f,%.1f,%d,%d,%u,%.2f,%.0f\n",
                    (unsigned long)t.ms, (unsigned)t.state, latStr, lngStr,
                    t.posX, t.posY, t.rawAlt, t.rawVz, t.totalG,
                    t.linAx, t.linAy, t.pitch, t.roll, t.yaw, t.tempC, t.humidity,
                    t.agl, t.vz, t.predicted, t.ax, t.ay, t.az, t.gx, t.gy, t.gz, t.tilt, t.pressure,
                    t.sats, t.gpsAlt, t.gpsSpeed, t.hdop,
-                   t.burnout, t.ejected, (unsigned)t.flags);
+                   t.burnout, t.ejected, (unsigned)t.flags, t.battV, t.heading);
   if (n > 0) logLen = min(logLen + (size_t)n, LOG_BUF_SIZE - 1);
 }
 
@@ -2364,6 +2667,10 @@ void loggerTick() {
   }
   if (changed && now.state == STATE_LANDED && sdOk) appendFlightSummary(now.rpt);
   savedState = now.state;
+  if (magSave && now.state == STATE_STANDBY) {
+    magSave = false;
+    prefs.putBytes("mag", &magOffset, sizeof(magOffset));
+  }
 }
 
 void loggerTask(void*) {
@@ -2378,7 +2685,8 @@ void loggerTask(void*) {
 // ============================================================================
 bool padReady(const Telemetry& t) {
   return bmeOk && imuOk && sdOk && !sdError && t.calOk && t.tilt < PAD_MAX_TILT_DEG &&
-         imuDrops + baroDrops + sdDrops == 0;
+         imuDrops + baroDrops + sdDrops == 0 &&
+         (t.battV < 0.5f || t.battV >= BATTERY_LOW_V);   // Near 0 means no battery: running from USB
 }
 
 // Pad: one short blink every 2 s = ready, rapid = not ready. Flight: solid.
@@ -2401,12 +2709,123 @@ bool statusLight(const Telemetry& t) {
   return false;
 }
 
+#if CUSTOM_PCB
+// This board has no light, so the buzzer does its job. Pad: one chirp every 3 s = ready,
+// three = not ready. Silent in flight. Landed: beeps out the peak altitude, which also helps find it.
+bool buzzerOn(const Telemetry& t) {
+  if (t.state == STATE_LANDED) return statusLight(t);
+  if (t.state != STATE_STANDBY) return false;
+  uint32_t at = t.ms % 3000;
+  return at < (padReady(t) ? 150 : 750) && at % 300 < 150;
+}
+
+// ============================================================================
+// LIVE RADIO (runs only inside radioTask)
+// ============================================================================
+// The settings and RadioPacket must match ground-station/ground-station.ino
+constexpr float   LORA_FREQ_MHZ = 915.0f;
+constexpr float   LORA_BW_KHZ   = 500.0f;   // US rules ask for at least 500 kHz on a fixed frequency at this power
+constexpr uint8_t LORA_SF       = 9;
+constexpr uint8_t LORA_CR       = 5;
+constexpr int8_t  LORA_DBM      = 22;
+constexpr uint8_t PACKET_MAGIC  = 0x4E;
+constexpr uint8_t PACKET_VERSION = 1;
+
+// An SD card keeps driving the shared MISO wire until it is clocked once more after it is deselected
+struct SharedSpiHal : ArduinoHal {
+  using ArduinoHal::ArduinoHal;
+  void spiBeginTransaction() override {
+    SPI.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE0));   // Also waits for the SD card's turn to end
+    SPI.transfer(0xFF);
+  }
+};
+SharedSpiHal radioHal(SPI);
+LLCC68 radio = new Module(&radioHal, LORA_CS_PIN, RADIOLIB_NC, RADIOLIB_NC, LORA_BUSY_PIN);
+
+RadioPacket makePacket(const Telemetry& t, uint16_t seq) {
+  RadioPacket p = {};
+  p.magic = PACKET_MAGIC;
+  p.version = PACKET_VERSION;
+  p.seq = seq;
+  p.metMs = t.met;
+  p.state = t.state;
+  p.status = (imuOk ? 1 : 0) | (bmeOk ? 2 : 0) | (sdOk && !sdError ? 4 : 0) | (t.fix ? 8 : 0) |
+             (padReady(t) ? 16 : 0) | (t.burnout ? 32 : 0) | (t.ejected ? 64 : 0);
+  p.flags = t.flags;
+  p.sats = t.sats;
+  p.alt = t.agl; p.vz = t.vz; p.g = t.totalG; p.maxAlt = t.rpt.maxAlt;
+  p.tiltDeg = lroundf(t.tilt);
+  p.headingDeg = lroundf(t.heading);
+  p.tempC10 = lroundf(t.tempC * 10.0f);
+  p.battMv = lroundf(t.battV * 1000.0f);
+  p.lat = lround(t.lat * 1e7); p.lng = lround(t.lng * 1e7);
+  p.gpsAlt = t.gpsAlt;
+  return p;
+}
+
+bool startRadio() {
+  static bool withTcxo = false;      // The module's data sheet does not say which clock it has, so try both
+  radio.tcxoVoltage = withTcxo ? RadioLibTCXOVoltage_t::Voltage1V8 : RadioLibTCXOVoltage_t::VoltageNone;
+  withTcxo = !withTcxo;
+  ConfigLoRa_t cfg;
+  cfg.frequency = LORA_FREQ_MHZ;
+  cfg.bandwidth = LORA_BW_KHZ;
+  cfg.spreadingFactor = LORA_SF;
+  cfg.codingRate = LORA_CR;
+  cfg.power = LORA_DBM;
+  int16_t err = radio.begin(cfg);
+  if (err == RADIOLIB_ERR_NONE) err = radio.setDio2AsRfSwitch(true);
+  if (err == RADIOLIB_ERR_NONE) Serial.println("[OK] Live radio sending");
+  else Serial.printf("[FAIL] Live radio: error %d\n", err);
+  return err == RADIOLIB_ERR_NONE;
+}
+
+void radioTask(void*) {
+  uint16_t seq = 0;
+  for (;;) {
+    if (radioState != 1) {
+      radioState = startRadio();
+      if (radioState != 1) {
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        continue;
+      }
+    }
+    Telemetry t = latestTelemetry();
+    uint32_t startMs = millis();
+    RadioPacket p = makePacket(t, seq++);
+    bool sent = radio.startTransmit((uint8_t*)&p, sizeof(p)) == RADIOLIB_ERR_NONE;
+    if (sent) {
+      vTaskDelay(pdMS_TO_TICKS(radio.getTimeOnAir(sizeof(p)) / 1000 + 10));
+      sent = radio.checkIrq(RADIOLIB_IRQ_TX_DONE) == 1;
+      radio.finishTransmit();
+    }
+    if (!sent) {
+      radioState = 0;
+      Serial.println("[LOST] Live radio stopped sending, restarting it");
+      continue;
+    }
+    bool flying = t.state == STATE_FLIGHT || t.state == STATE_APOGEE;
+    uint32_t every = flying ? 200 : 1000, took = millis() - startMs;
+    if (took < every) vTaskDelay(pdMS_TO_TICKS(every - took));
+  }
+}
+#endif
+
 // ============================================================================
 // SETUP & MAIN LOOP
 // ============================================================================
 void setup() {
-  Serial.begin(115200);
+#if CUSTOM_PCB
+  Serial.setTxBufferSize(2048);
+  Serial.setTxTimeoutMs(0);          // Never wait for a computer that has stopped listening
+  ledcAttach(BUZZER_PIN, BUZZER_HZ, 8);
+  pinMode(LORA_CS_PIN, OUTPUT);      // Keep the radio off the shared bus while the SD card starts
+  digitalWrite(LORA_CS_PIN, HIGH);
+#else
   pinMode(STATUS_LED_PIN, OUTPUT);
+#endif
+  Serial.begin(115200);
+  SPI.begin(SPI_SCK_PIN, SPI_MISO_PIN, SPI_MOSI_PIN);
   bool resuming = canResume();
   if (!resuming) delay(400);
   logQueue = xQueueCreate(LOG_QUEUE_ROWS, sizeof(LogRow));
@@ -2426,7 +2845,7 @@ void setup() {
     prefs.getBytes("report", &lastReport, sizeof(lastReport));
   }
 
-  Serial2.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
 
   // Look for the sensors until both are up; anything still missing is retried on the pad
   uint32_t searchStart = millis();
@@ -2450,14 +2869,16 @@ void setup() {
 
   // Sensors first, so a mid-air restart is recording again before Wi-Fi comes up
   if (logQueue) {
-    xTaskCreatePinnedToCore(loggerTask, "logger", 8192, NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(loggerTask, "logger", 8192, NULL, 2, NULL, APP_CORE);
   } else {
     sdError = true;
     Serial.println("[ERR] Not enough memory for the log queue.");
   }
-  xTaskCreatePinnedToCore(sensorTask, "sensors", 8192, NULL, 3, NULL, 1);
-  setGPSAirborneMode();
-  setGPSFastRate();
+  xTaskCreatePinnedToCore(sensorTask, "sensors", 8192, NULL, 3, NULL, APP_CORE);
+#if CUSTOM_PCB
+  xTaskCreatePinnedToCore(radioTask, "radio", 6144, NULL, 1, NULL, APP_CORE);
+#endif
+  setupGps();
 
   const char* headerKeys[] = {"X-Zero-Token"};
   server.collectHeaders(headerKeys, 1);
@@ -2480,7 +2901,11 @@ void loop() {
   server.handleClient();
 
   Telemetry t = latestTelemetry();
+#if CUSTOM_PCB
+  ledcWrite(BUZZER_PIN, buzzerOn(t) ? 128 : 0);
+#else
   digitalWrite(STATUS_LED_PIN, statusLight(t));
+#endif
 
   uint32_t nowMs = millis();
   if (nowMs - lastSerialMs >= SERIAL_INTERVAL_MS) {
