@@ -66,6 +66,6 @@ Use a fine tip, flux and thin solder. Work in this order:
 
 - Battery: single-cell 3.7 V LiPo with a JST PH 2.0 mm plug. Compare the + and - marks with your plug before you connect it, because sellers wire them both ways. The board has reverse-polarity protection.
 - Always connect the LoRa antenna before transmitting.
-- It needs firmware written for this board. The version for the separate modules does not run on it.
+- Use the flight code in this repository with Tools > Board set to ESP32C3 Dev Module. The other settings are listed in the main README. It has not run on real hardware yet.
 - Steel rods near the board disturb the compass. Use brass, aluminium or nylon, and calibrate it in the finished cage.
 - There is no output for firing an ejection charge, and no extra static protection on the USB port.
