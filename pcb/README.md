@@ -42,5 +42,5 @@ The motion sensor's +Y axis points to the nose. The LoRa module needs DIO2 set a
 
 ## Ordering
 
-Files are in `order/`: `n1-flight-computer-gerbers.zip`, `BOM.csv` (parts) and `CPL.csv` (positions).
-Choose 4 layers, 1.6 mm, 1 oz, assembly on the top side, and let the maker add panel rails because the board is small.
+Files are in `order/`: `n1-flight-computer-gerbers.zip`, `BOM.csv` (parts) and `CPL.csv` (positions). NextPCB takes the two `NextPCB-` Excel files instead of the CSVs.
+Choose 4 layers, 1.6 mm, 1 oz, 0.3 mm minimum hole, 5/5 mil spacing, assembly on the top side, and let the maker add panel rails because the board is small.
