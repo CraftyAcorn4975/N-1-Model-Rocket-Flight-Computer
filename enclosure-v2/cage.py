@@ -6,7 +6,7 @@ from cadquery import Vector as V, Location, Plane
 BOARD=os.environ.get("BOARD","../pcb/n1-flight-computer.step")
 # ---------- parameters ----------
 R=18.8                              # cage radius
-BW,BL,BT=32.0,58.0,1.6              # board
+BW,BL,BT=32.0,61.0,1.6              # board
 CT,CW,CL=10.0,34.0,50.0             # 103450 cell
 PT,PW=CT+.8,CW+.6                   # battery pocket
 SH=.6                               # battery shifted away from the board
@@ -15,7 +15,7 @@ TAIL,TP,NOSE=3.0,2.4,1.6            # plate thicknesses
 ZP=54.0                             # middle plate underside
 GAP=7.5                             # GPS antenna space
 ZB,Z_BAT=.4,1.8                     # board tail edge, battery tail end
-PATCH=(18.6,18.6,7.1); PY=-4.6      # GPS antenna
+PATCH=(18.6,18.6,7.1); PY=-6.0      # GPS antenna
 RODS=[(12.7,-9.0),(-12.7,-9.0)]
 Y1=PT/2-SH; Y0=Y1-PT; YB=Y1+DIV+.4; YC=(Y0+Y1)/2; Z_N=ZP+TP+GAP; YF=YB+BT
 EDGE=14.75                          # plates touch the board only outside this
@@ -51,7 +51,7 @@ def middle_plate():
     k=plate(ZP,ZP+TP).cut(notch(ZP-1,ZP+TP+1))
     for x,y in TABS: k=k.cut(b(x,y,1.8,1.5,ZP-1,2.4))
     w=PATCH[0]
-    rim=b(0,PY,w+2.4,w+2.4,ZP+TP-.1,1.6).cut(b(0,PY,w+.4,w+.4,ZP+TP,3)).cut(box(-6,6,-20,20,ZP+TP,ZP+9)).cut(box(-20,20,-10.5,.5,ZP+TP,ZP+9)).cut(box(-20,20,4.75,20,ZP+TP,ZP+9)).cut(box(6,20,-6,20,ZP+TP,ZP+9))
+    rim=b(0,PY,w+2.4,w+2.4,ZP+TP-.1,1.6).cut(b(0,PY,w+.4,w+.4,ZP+TP,3)).cut(box(-6,6,-20,20,ZP+TP,ZP+9)).cut(box(-20,20,PY-5.9,PY+5.1,ZP+TP,ZP+9)).cut(box(-20,20,4.75,20,ZP+TP,ZP+9)).cut(box(6,20,PY-1.4,20,ZP+TP,ZP+9))
     k=k.union(rnd(rim))
     for x,y in RODS: k=k.cut(cyl(x,y,ZP+TP,ZP+9,3.4))
     return k
@@ -91,9 +91,9 @@ def patch():
     w,l,h=PATCH; z=ZP+TP
     return [("GPS_antenna_base",b(0,PY,w,l,z,2),METAL),("GPS_antenna_ceramic",b(0,PY,w,l,z+2,h-2.05,.4),(.8,.72,.55)),("GPS_antenna_patch",b(0,PY,13,13,z+h-.05,.05,.8),METAL)]
 def plugs():
-    x=8.9; k=box(x-3.0,x+3.0,YF+.6,YF+5.1,14.2,16.15)
+    x=9.1; k=box(x-2.9,x+2.9,YF+1.0,YF+5.5,14.0,15.95)
     u=lambda X,Z: cyl(0,0,0,1.25,1.6).translate((0,0,0)).val().moved(Location(Plane(origin=(X,YF+1.3,Z),xDir=(-1,0,0),normal=(0,1,0))))
-    return [("Battery_plug_PH",k,(.96,.95,.92)),("GPS_uFL_plug",cq.Workplane(obj=u(12.2,ZB+BL-17.65)),(.85,.67,.25)),("LoRa_uFL_plug",cq.Workplane(obj=u(1.7,ZB+BL-47.45)),(.85,.67,.25))]
+    return [("Battery_plug_PH",k,(.96,.95,.92)),("GPS_uFL_plug",cq.Workplane(obj=u(12.2,ZB+BL-22.55)),(.85,.67,.25)),("LoRa_uFL_plug",cq.Workplane(obj=u(1.7,ZB+BL-50.45)),(.85,.67,.25))]
 def rounded(pts,r=1.2):
     P=[V(*q) for q in pts]; e=[]; cur=P[0]
     for a,p,c in zip(P,P[1:],P[2:]):
@@ -103,9 +103,9 @@ def rounded(pts,r=1.2):
         if (s-cur).Length>1e-4: e.append(cq.Edge.makeLine(cur,s))
         e.append(cq.Edge.makeThreePointArc(s,m,q)); cur=q
     e.append(cq.Edge.makeLine(cur,P[-1])); return cq.Wire.assembleEdges(e)
-yw=YF+2.85; gz=ZB+BL-17.65; lz=ZB+BL-47.45
-WIRES=[("Battery_plus",(.85,.1,.1),1.3,[(9.9,yw,14.3),(9.9,yw,12.2),(7.0,11.9,9.4),(4.15,10.7,7.4),(4.05,10.5,1.4),(.75,10.3,-.95),(.75,4.0,-.95),(.75,1.5,.9),(.3,-1.0,.9),(-5,-1.4,.95),(-5,-1.4,Z_BAT+.2)]),
- ("Battery_minus",(.08,.08,.08),1.3,[(7.9,yw,14.3),(7.9,yw-.6,12.6),(6.0,10.3,11.0),(4.1,9.1,9.4),(4.05,9.0,1.4),(2.35,8.7,-.95),(2.35,4.0,-.95),(2.35,1.5,.9),(3.4,-.2,.9),(8,-.2,.95),(8,-.2,Z_BAT+.2)]),
+yw=YF+3.2; gz=ZB+BL-22.55; lz=ZB+BL-50.45
+WIRES=[("Battery_plus",(.85,.1,.1),1.3,[(10.1,yw,14.1),(10.1,yw,12.2),(7.0,11.9,9.4),(4.15,10.7,7.4),(4.05,10.5,1.4),(.75,10.3,-.95),(.75,4.0,-.95),(.75,1.5,.9),(.75,-2.1,.9),(9,-2.1,.95),(9,-2.1,Z_BAT+.2)]),
+ ("Battery_minus",(.08,.08,.08),1.3,[(8.1,yw,14.1),(8.1,yw-.6,12.6),(6.0,10.3,11.0),(4.1,9.1,9.4),(4.05,9.0,1.4),(2.35,8.7,-.95),(2.35,4.0,-.95),(2.35,1.5,.9),(3.4,-.2,.9),(9,-.2,.95),(9,-.2,Z_BAT+.2)]),
  ("GPS_coax",(.3,.3,.32),1.13,[(12.3,YF+1.95,gz+1.5),(12.9,YF+2.0,gz+3.4),(13.0,YF+2.0,ZB+BL-2),(12.6,YF+1.0,ZB+BL+1.6),(11.2,5.2,ZB+BL+1.3),(10.2,3.2,ZP+TP+1.3),(9.2,2.0,ZP+TP+1.3)]),
  ("LoRa_antenna_cable",(.3,.3,.32),1.13,[(1.3,YF+1.95,lz-1.5),(.2,YF+2.6,lz-3.4),(-1.0,13.4,lz-7.2),(-1.0,13.6,-TAIL-8)])]
 def wires():
